@@ -5,9 +5,9 @@
 //!
 //! A text clip is a style and some words; the compositor wants a picture. This
 //! crate is the step between: it finds the face, shapes each line, turns the
-//! glyph outlines into paths, and paints them - plate, shadow, outline, fill,
-//! and the glyphs that paint their own colours - onto a canvas the size of
-//! the output frame, transparent everywhere the words are not.
+//! glyphs into outlines and fills them on a transparent canvas the size of
+//! the frame. A glyph that brings its own colours - an emoji, mostly - is
+//! drawn in them instead, over the words: see the `colour_glyphs` module.
 //!
 //! Frame-sized on purpose. The compositor places a picture by fitting it into
 //! the frame and then applying the clip's transform about its centre, so a
@@ -38,7 +38,14 @@
 //! stores them, so a title looks the same at 720p and 4K. Everything here
 //! converts to pixels once, at the top.
 
+mod colour_glyphs;
+#[cfg(test)]
+mod decoration_tests;
+#[cfg(test)]
+mod emoji_tests;
+pub mod finish;
 mod shape;
+pub use finish::Finish;
 pub use shape::{
     Align as StrokeAlign, Dash, Figure, Gradient, Head, Shadow, ShapeStyle, render_shape,
     render_shape_frame,
@@ -49,9 +56,11 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use colour_glyphs::{FaceKey, Mark, Pictures, Rendition};
+use finish::{Letters, Piece};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, Rect, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect,
+    Stroke, Transform,
 };
 use unicode_bidi::ParagraphBidiInfo;
 use unicode_linebreak::BreakOpportunity;
@@ -86,7 +95,8 @@ pub struct TitleStyle {
     pub font_weight: f64,
     /// Italic when true.
     pub italic: bool,
-    /// Decorations share the glyph fill, outline and shadow.
+    /// A rule under each line, placed by the face's underline metrics and
+    /// painted with the words: their fill, outline and shadow.
     pub underline: bool,
     /// A rule through each line using the selected face's strike metrics.
     pub strikethrough: bool,
@@ -126,6 +136,8 @@ pub struct TitleStyle {
     /// Stretches of the words in a look of their own over the rest; see
     /// [`TitleRun`]. Empty for a title in one look.
     pub runs: Vec<TitleRun>,
+    /// What the letters wear beyond the fields above; see [`finish`].
+    pub finish: Option<Finish>,
 }
 
 /// Some of a title's words in a look of their own: the characters
@@ -153,6 +165,14 @@ pub struct TitleRun {
     pub font_scale: Option<f64>,
     /// Outline colour, where the title has an outline.
     pub stroke_color: Option<String>,
+    /// A rounded box behind these characters alone, `#rrggbb[aa]`, sized
+    /// to them in their own size: under every word of the title, over the
+    /// title's own plate. On each line the characters reach, its own box.
+    pub plate: Option<String>,
+    /// How much of these characters shows, 0 to 1: their fill, outline,
+    /// box and shadow alike. At 0 they are not drawn but keep their room,
+    /// so the rest of the title sits where it would with them.
+    pub opacity: Option<f64>,
 }
 
 /// One word's box in canvas pixels, top-left origin, in reading order
@@ -193,6 +213,8 @@ pub struct RenderedFrame {
     pub block_dy: i32,
     /// See [`Rendered::words`].
     pub words: Vec<WordRect>,
+    /// See [`Rendered::runs`].
+    pub runs: Vec<Option<WordRect>>,
 }
 
 /// The finished title.
@@ -229,6 +251,10 @@ pub struct Rendered {
     /// layout this crate already does, kept for a caller that wants to
     /// reveal a title one word at a time without knowing what a word is.
     pub words: Vec<WordRect>,
+    /// Per run of the style, in its order, the box on the canvas round all
+    /// of its characters, at their own size; none for a run with nothing
+    /// set. What a caller moving one word on its own moves it about.
+    pub runs: Vec<Option<WordRect>>,
 }
 
 /// What can go wrong. Fonts fall back rather than fail, so this is short.
@@ -263,6 +289,9 @@ pub struct Fonts {
     db: fontdb::Database,
     /// What titles have learnt about the faces, kept for the next one.
     cache: Mutex<Cache>,
+    /// The colour glyphs' pictures, made once and shared by every title
+    /// painted with these faces, on whichever thread.
+    pictures: Pictures,
 }
 
 /// A face's bytes: the file mapped, or the data a font was loaded from.
@@ -273,27 +302,64 @@ struct Cache {
     /// Each face a title has been set in, opened once, with its index in
     /// its collection.
     data: HashMap<fontdb::ID, (FaceData, u32)>,
-    /// Per character, the faces that can draw it; learnt a title's missing
-    /// characters at a time, since each lesson reads every face; emptied
-    /// when a font is added.
+    /// For each character a title's own faces had no glyph for, the faces
+    /// that can draw it, learnt once by reading every face.
     covers: HashMap<char, Covers>,
 }
 
-/// The faces that can draw one character: those that paint colours of their
-/// own first, then the rest in the database's order. An emoji is wanted in
-/// colour whatever the title's weight, so a monochrome face that also has
-/// it - DejaVu, Symbola, hundreds of glyphs each - is only reached when no
-/// colour face does.
+/// The faces that can draw one character, in the database's order, split
+/// by how: in the glyph's own colours, or as an outline in the title's.
 #[derive(Default)]
 struct Covers {
     colour: Vec<fontdb::ID>,
     plain: Vec<fontdb::ID>,
 }
 
+/// Which way a character asks to be shown, by the variation selector that
+/// follows it: U+FE0F for an emoji's picture, U+FE0E for a letter. Without
+/// one, a picture where there is one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presentation {
+    Picture,
+    Letter,
+}
+
+impl Presentation {
+    fn before(next: Option<char>) -> Presentation {
+        if next == Some('\u{FE0E}') {
+            Presentation::Letter
+        } else {
+            Presentation::Picture
+        }
+    }
+}
+
 impl Covers {
-    /// Whether `id` is one of them.
-    fn has(&self, id: fontdb::ID) -> bool {
-        self.colour.contains(&id) || self.plain.contains(&id)
+    /// The faces to offer first, then the rest: the colour faces for a
+    /// picture, the plain ones for a letter.
+    fn in_order(&self, presentation: Presentation) -> [&[fontdb::ID]; 2] {
+        match presentation {
+            Presentation::Picture => [&self.colour, &self.plain],
+            Presentation::Letter => [&self.plain, &self.colour],
+        }
+    }
+
+    /// Whether `id` may set the character. Any face that draws it, as long
+    /// as no face in the kind asked for is passed over: an emoji goes to a
+    /// colour face where there is one, even when a plain face the title
+    /// already uses also has it.
+    fn lends(&self, id: fontdb::ID, presentation: Presentation) -> bool {
+        let [first, rest] = self.in_order(presentation);
+        if first.is_empty() {
+            rest.contains(&id)
+        } else {
+            first.contains(&id)
+        }
+    }
+
+    /// Whether some face draws the character in its own colours.
+    fn has_colour(&self) -> bool {
+        !self.colour.is_empty()
     }
 }
 
@@ -483,15 +549,14 @@ impl Fonts {
         let mut db = fontdb::Database::new();
         if system {
             db.load_system_fonts();
-            // fontdb knows a desk's font folders and not a phone's, so on a
-            // phone the system had lent titles nothing: every script the
-            // bundled faces lack was boxes.
+            // fontdb knows a desk's font folders and not Android's, so
+            // they are named here: without them the system lends titles
+            // nothing, and every script the bundled faces lack draws as
+            // boxes.
             #[cfg(target_os = "android")]
             for dir in ["/system/fonts", "/product/fonts"] {
                 db.load_fonts_dir(dir);
             }
-            #[cfg(target_os = "ios")]
-            db.load_fonts_dir("/System/Library/Fonts");
         }
         for face in BUNDLED.iter().chain(BASE_FONTS.iter()) {
             db.load_font_data(face.to_vec());
@@ -502,6 +567,7 @@ impl Fonts {
         Fonts {
             db,
             cache: Mutex::default(),
+            pictures: Pictures::default(),
         }
     }
 
@@ -651,15 +717,19 @@ impl Fonts {
             .collect();
         let own_of = |at: usize| owns[look_of.get(at).copied().unwrap_or(0)];
 
+        // What to learn about: what a look's face lacks, and what it has but
+        // the words ask to see as a picture (`©` then U+FE0F), which a
+        // colour face may draw.
         let mut missing: Vec<char> = style
             .content
             .char_indices()
-            .filter(|&(at, ch)| {
+            .zip(style.content.chars().skip(1).map(Some).chain([None]))
+            .filter(|&((at, ch), next)| {
                 !ch.is_control()
-                    && own_faces[own_of(at)].glyph_index(ch).is_none()
+                    && (own_faces[own_of(at)].glyph_index(ch).is_none() || next == Some('\u{FE0F}'))
                     && !cache.covers.contains_key(&ch)
             })
-            .map(|(_, ch)| ch)
+            .map(|((_, ch), _)| ch)
             .collect();
         missing.sort_unstable();
         missing.dedup();
@@ -711,13 +781,14 @@ impl Fonts {
                     return;
                 };
                 for &ch in chars {
-                    let (Some(how), Some(covers)) = (draws(&face, ch), cache.covers.get_mut(&ch))
-                    else {
+                    let Some(rendition) = colour_glyphs::rendition(&face, ch) else {
                         continue;
                     };
-                    match how {
-                        Draw::Colour => covers.colour.push(info.id),
-                        Draw::Outline => covers.plain.push(info.id),
+                    if let Some(covers) = cache.covers.get_mut(&ch) {
+                        match rendition {
+                            Rendition::Colour => covers.colour.push(info.id),
+                            Rendition::Outline => covers.plain.push(info.id),
+                        }
                     }
                 }
             });
@@ -740,7 +811,8 @@ impl Fonts {
     ) -> Vec<usize> {
         let mut out = vec![0; text.len()];
         let mut last = 0;
-        for (at, ch) in text.char_indices() {
+        let nexts = text.chars().skip(1).map(Some).chain([None]);
+        for ((at, ch), next) in text.char_indices().zip(nexts) {
             let look = look_of.get(at).copied().unwrap_or(0);
             let own = owns[look];
             let want = Want {
@@ -748,19 +820,24 @@ impl Fonts {
                 italic: looks[look].italic,
             };
             let covers = cache.covers.get(&ch);
+            let presentation = Presentation::before(next);
+            // The look's own face keeps what it has, unless the words ask
+            // for a picture of it and a colour face has one.
+            let keeps = own_faces[own].glyph_index(ch).is_some()
+                && !(next == Some('\u{FE0F}') && covers.is_some_and(Covers::has_colour));
             let lends = |ids: &[fontdb::ID], index: usize| {
-                index != own && covers.is_some_and(|covers| covers.has(ids[index]))
+                index != own && covers.is_some_and(|covers| covers.lends(ids[index], presentation))
             };
             let index = if joins(ch) && at > 0 {
                 // A mark, a joiner, a skin tone: with what it modifies.
                 last
-            } else if own_faces[own].glyph_index(ch).is_some() {
+            } else if keeps {
                 own
             } else if lends(ids, last) {
                 last
             } else if let Some(index) = (0..ids.len()).find(|&index| lends(ids, index)) {
                 index
-            } else if let Some(id) = self.nearest(covers, want) {
+            } else if let Some(id) = self.nearest(covers, want, presentation) {
                 ids.push(id);
                 ids.len() - 1
             } else {
@@ -772,22 +849,28 @@ impl Fonts {
         out
     }
 
-    /// Of the faces that cover the character, the one closest to the style's
-    /// slant and weight; the database's order breaks a tie. A colour face
-    /// wins before weight is considered: its colours are the point of it,
-    /// and a title in a heavy weight still wants its emoji in colour.
-    fn nearest(&self, covers: Option<&Covers>, want: Want) -> Option<fontdb::ID> {
-        let covers = covers?;
-        let closest = |ids: &[fontdb::ID]| {
-            ids.iter()
-                .filter_map(|&id| self.db.face(id))
-                .min_by_key(|info| {
-                    let italic = info.style != fontdb::Style::Normal;
-                    (italic != want.italic, info.weight.0.abs_diff(want.weight))
-                })
-                .map(|info| info.id)
-        };
-        closest(&covers.colour).or_else(|| closest(&covers.plain))
+    /// The face to borrow for a character no face in use can lend: among
+    /// the faces of the kind it is shown as - the colour ones for a
+    /// picture - if any has it, else among the rest; within them, the same
+    /// slant first, then the nearest weight, then the database's order. A
+    /// heavy title's emoji are still drawn in colour, not in a heavy face's
+    /// outline.
+    fn nearest(
+        &self,
+        covers: Option<&Covers>,
+        want: Want,
+        presentation: Presentation,
+    ) -> Option<fontdb::ID> {
+        let [first, rest] = covers?.in_order(presentation);
+        let group = if first.is_empty() { rest } else { first };
+        group
+            .iter()
+            .filter_map(|&id| self.db.face(id))
+            .min_by_key(|info| {
+                let italic = info.style != fontdb::Style::Normal;
+                (italic != want.italic, info.weight.0.abs_diff(want.weight))
+            })
+            .map(|info| info.id)
     }
 
     /// A face's bytes, opened once and kept.
@@ -843,9 +926,17 @@ struct Look {
     /// Its em, as a multiple of the title's.
     scale: f32,
     fill: Color,
+    /// The fill is a run's own, which a finish's blend and turns leave be.
+    own_fill: bool,
     /// The outline's colour; none for one that does not parse, which the
     /// title's outline did not draw either.
     edge: Option<Color>,
+    /// A box behind its characters alone; none for none.
+    plate: Option<Color>,
+    /// How much of it shows; the colours above already carry it.
+    opacity: f32,
+    /// The run of the style it is, none for the title's own.
+    run: Option<usize>,
 }
 
 /// The looks a title is set in - its own first, then one per run - and,
@@ -859,7 +950,11 @@ fn looks_of(style: &TitleStyle) -> (Vec<Look>, Vec<usize>) {
         strikethrough: style.strikethrough,
         scale: 1.0,
         fill: colour(&style.color).unwrap_or(Color::WHITE),
+        own_fill: false,
         edge: colour(&style.stroke_color),
+        plate: None,
+        opacity: 1.0,
+        run: None,
     };
     let mut look_of = vec![0; style.content.len()];
     let mut looks = vec![base.clone()];
@@ -874,11 +969,20 @@ fn looks_of(style: &TitleStyle) -> (Vec<Look>, Vec<usize>) {
         .chain(std::iter::once(style.content.len()))
         .collect();
     let count = bytes.len() - 1;
-    for run in &style.runs {
+    for (index, run) in style.runs.iter().enumerate() {
         let (start, end) = (run.start.min(count), run.end.min(count));
         if start >= end {
             continue;
         }
+        let opacity = run
+            .opacity
+            .filter(|opacity| opacity.is_finite())
+            .map_or(1.0, |opacity| opacity.clamp(0.0, 1.0) as f32);
+        let faded = |color: Color| {
+            let mut color = color;
+            color.apply_opacity(opacity);
+            color
+        };
         looks.push(Look {
             weight: run.font_weight.unwrap_or(base.weight),
             italic: run.italic.unwrap_or(base.italic),
@@ -888,134 +992,47 @@ fn looks_of(style: &TitleStyle) -> (Vec<Look>, Vec<usize>) {
                 .font_scale
                 .filter(|scale| scale.is_finite())
                 .map_or(1.0, |scale| scale.clamp(0.1, 10.0) as f32),
-            fill: run.color.as_deref().and_then(colour).unwrap_or(base.fill),
-            edge: run.stroke_color.as_deref().and_then(colour).or(base.edge),
+            fill: faded(run.color.as_deref().and_then(colour).unwrap_or(base.fill)),
+            own_fill: run.color.as_deref().and_then(colour).is_some(),
+            edge: run
+                .stroke_color
+                .as_deref()
+                .and_then(colour)
+                .or(base.edge)
+                .map(faded),
+            plate: run.plate.as_deref().and_then(colour).map(faded),
+            opacity,
+            run: Some(index),
         });
         look_of[bytes[start]..bytes[end]].fill(looks.len() - 1);
     }
     (looks, look_of)
 }
 
-/// What `face` draws `ch` with, when it draws it: colours of its own, or
-/// an outline for the title's fill to colour.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Draw {
-    /// A bitmap strike or layered `COLR` paints - a picture the face
-    /// colours itself, as an emoji is.
-    Colour,
-    /// An outline the words' fill colours.
-    Outline,
-}
-
-/// Whether `face` can draw `ch`, and how: it has a glyph, and the glyph
-/// either carries colours the face paints on its own - a colour emoji
-/// face's picture, which has no outline to fill - or is an outline.
-fn draws(face: &ttf_parser::Face<'_>, ch: char) -> Option<Draw> {
-    struct Nowhere;
-    impl ttf_parser::OutlineBuilder for Nowhere {
-        fn move_to(&mut self, _: f32, _: f32) {}
-        fn line_to(&mut self, _: f32, _: f32) {}
-        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
-        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
-        fn close(&mut self) {}
-    }
-    let glyph = face.glyph_index(ch)?;
-    if own_colours(face, glyph) {
-        return Some(Draw::Colour);
-    }
-    (ch.is_whitespace() || face.outline_glyph(glyph, &mut Nowhere).is_some())
-        .then_some(Draw::Outline)
-}
-
-/// Whether `glyph` paints colours of its own that this crate can draw: a
-/// bitmap strike in a colour format, or the layered paints of a `COLR`
-/// face simple enough to follow - solid fills over outlines, which is all
-/// a layered emoji face needs. A monochrome strike is not one; that is
-/// the outline's job, done better. An `SVG` document would want another
-/// renderer whole, and stays out. https://github.com/jub0t/Concat/issues/276
-fn own_colours(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> bool {
-    if let Some(image) = face.glyph_raster_image(glyph, u16::MAX)
-        && matches!(
-            image.format,
-            ttf_parser::RasterImageFormat::PNG | ttf_parser::RasterImageFormat::BitmapPremulBgra32
-        )
-    {
-        return true;
-    }
-    if !face.is_color_glyph(glyph) {
-        return false;
-    }
-    // Probed rather than trusted: a `COLR` v1 glyph drawn with gradients
-    // or clips would come out wrong, and a face that only has those would
-    // draw nothing at all - a box, or a fallback face, beats that.
-    Layering::of(face, glyph, ttf_parser::RgbaColor::new(0, 0, 0, 255)).is_some()
-}
-
-/// What a face's `COLR` says about one glyph: the layers it paints, as
-/// glyph and palette colour, in the order they go down - and whether it
-/// painted only what this crate follows. A gradient, a clip, a transform
-/// or a composite mode would come out wrong or not at all, so the glyph
-/// falls back to its outline instead.
-struct Layering {
-    layers: Vec<(ttf_parser::GlyphId, ttf_parser::RgbaColor)>,
-    /// The outline awaiting its colour; `COLR` pairs them.
-    pending: Option<ttf_parser::GlyphId>,
-    /// Something outside the simple case turned up.
-    other: bool,
-}
-
-impl Layering {
-    /// The layers `COLR` paints for `glyph`, or `None` when it paints none
-    /// or paints them in a way this crate does not follow.
-    fn of(
-        face: &ttf_parser::Face<'_>,
-        glyph: ttf_parser::GlyphId,
-        foreground: ttf_parser::RgbaColor,
-    ) -> Option<Vec<(ttf_parser::GlyphId, ttf_parser::RgbaColor)>> {
-        let mut layering = Layering {
-            layers: Vec::new(),
-            pending: None,
-            other: false,
-        };
-        face.paint_color_glyph(glyph, 0, foreground, &mut layering)?;
-        (!layering.other && layering.pending.is_none() && !layering.layers.is_empty())
-            .then_some(layering.layers)
-    }
-}
-
-impl<'a> ttf_parser::colr::Painter<'a> for Layering {
-    fn outline_glyph(&mut self, glyph_id: ttf_parser::GlyphId) {
-        self.pending = Some(glyph_id);
-    }
-    fn paint(&mut self, paint: ttf_parser::colr::Paint<'a>) {
-        match (paint, self.pending.take()) {
-            (ttf_parser::colr::Paint::Solid(colour), Some(glyph_id)) => {
-                self.layers.push((glyph_id, colour));
-            }
-            _ => self.other = true,
+/// Which of `finish`'s colours in turn each byte of `content` takes: the
+/// next at each letter, or at each word. Marks go with their letter, and
+/// air takes none. All zero for a title whose letters take no turns.
+fn turns_of(content: &str, finish: Option<&Finish>) -> Vec<usize> {
+    let mut turn_of = vec![0; content.len()];
+    let Some(finish) = finish.filter(|finish| finish.turns.len() > 1) else {
+        return turn_of;
+    };
+    let mut next = 0;
+    let mut now = 0;
+    let mut inside = false;
+    for (at, ch) in content.char_indices() {
+        if ch.is_whitespace() {
+            inside = false;
+            continue;
         }
+        if !(joins(ch) || finish.turn_words && inside) {
+            now = next % finish.turns.len();
+            next += 1;
+        }
+        inside = true;
+        turn_of[at..at + ch.len_utf8()].fill(now);
     }
-    fn push_clip(&mut self) {
-        self.other = true;
-    }
-    fn push_clip_box(&mut self, _: ttf_parser::colr::ClipBox) {
-        self.other = true;
-    }
-    fn pop_clip(&mut self) {
-        self.other = true;
-    }
-    fn push_layer(&mut self, _: ttf_parser::colr::CompositeMode) {
-        self.other = true;
-    }
-    fn pop_layer(&mut self) {
-        self.other = true;
-    }
-    fn push_transform(&mut self, _: ttf_parser::Transform) {
-        self.other = true;
-    }
-    fn pop_transform(&mut self) {
-        self.other = true;
-    }
+    turn_of
 }
 
 /// A character that belongs with the one before it and is set in its face:
@@ -1031,11 +1048,11 @@ fn joins(ch: char) -> bool {
 /// per look that has glyphs on it, its advance width, and each of its
 /// words' `(start_x, end_x)` in that same pen space, left to right.
 struct Line {
-    /// `(look, outlines)`, for the look's fill and outline to paint.
-    paths: Vec<(usize, Path)>,
-    /// The glyphs that paint their own colours - a picture rather than an
-    /// outline - at that same pen origin, for laying over the words. The
-    /// fill would wash their colours out, so they stay out of `paths`.
+    /// `(look, turn, outlines)`, for the look's fill and outline to paint.
+    paths: Vec<(usize, usize, Path)>,
+    /// The glyphs drawn in their own colours, in the same pen space, left
+    /// to right. A look's fill, outline and shadow would paint over those
+    /// colours, so they stay out of `paths` and are laid on last.
     marks: Vec<Mark>,
     width: f32,
     words: Vec<(f32, f32)>,
@@ -1049,25 +1066,6 @@ struct Line {
     em: f32,
 }
 
-/// A glyph that colours itself, in pen space at its line's origin: an
-/// emoji, or a layered `COLR` face's glyphs. Drawn after the words, with
-/// no shadow and no outline of their own - they are pictures, and a box
-/// around them would be a box. https://github.com/jub0t/Concat/issues/276
-enum Mark {
-    /// The font's own bitmap, decoded, at its box: left edge, top edge,
-    /// and size in pixels.
-    Bitmap {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        pixmap: Pixmap,
-    },
-    /// Outlines each with the colour the face paints it in, already
-    /// placed.
-    Layers(Vec<(Path, Color)>),
-}
-
 /// A colour from `#rrggbb` or `#rrggbbaa`; anything else is `None`.
 fn colour(hex: &str) -> Option<Color> {
     let hex = hex.trim().strip_prefix('#')?;
@@ -1077,16 +1075,6 @@ fn colour(hex: &str) -> Option<Color> {
         8 => Color::from_rgba8(byte(0)?, byte(2)?, byte(4)?, byte(6)?).into(),
         _ => None,
     }
-}
-
-/// The same colour in the bytes a font's palette wants.
-fn rgba(color: Color) -> ttf_parser::RgbaColor {
-    ttf_parser::RgbaColor::new(
-        (color.red() * 255.0).round() as u8,
-        (color.green() * 255.0).round() as u8,
-        (color.blue() * 255.0).round() as u8,
-        (color.alpha() * 255.0).round() as u8,
-    )
 }
 
 /// Collects a glyph's outline, scaled and placed, into a path under
@@ -1134,10 +1122,16 @@ impl ttf_parser::OutlineBuilder for Outliner<'_> {
 /// its looks, and its sizes in pixels.
 struct Setter<'a> {
     faces: &'a [rustybuzz::Face<'a>],
+    /// What each face's colour glyph pictures are kept under.
+    keys: &'a [FaceKey],
+    /// Where those pictures are kept.
+    pictures: &'a Pictures,
     /// The title's em; a look's is this times its scale.
     em: f32,
     tracking: f32,
     looks: &'a [Look],
+    /// How many colours its letters take in turn; none or one for no turns.
+    turns: usize,
     /// Per look, its own face's ascent and descent at the look's size.
     metrics: &'a [(f32, f32)],
 }
@@ -1149,6 +1143,7 @@ struct Paragraph<'a> {
     bidi: ParagraphBidiInfo<'a>,
     face_of: &'a [usize],
     look_of: &'a [usize],
+    turn_of: &'a [usize],
 }
 
 impl Setter<'_> {
@@ -1249,9 +1244,13 @@ impl Setter<'_> {
         }
         let look_at = |at: usize| para.look_of.get(at).copied().unwrap_or(0);
         let (levels, runs) = para.bidi.visual_runs(range.clone());
-        // One outline per look, made as the look first turns up.
-        let mut builders: Vec<Option<PathBuilder>> = self.looks.iter().map(|_| None).collect();
-        let mut marks: Vec<Mark> = Vec::new();
+        // One outline per look, and per colour its letters take in turn,
+        // made as each first turns up.
+        let turns = self.turns.max(1);
+        let turn_at = |at: usize| para.turn_of.get(at).copied().unwrap_or(0);
+        let mut builders: Vec<Option<PathBuilder>> =
+            (0..self.looks.len() * turns).map(|_| None).collect();
+        let mut marks = Vec::new();
         let mut pen = 0.0_f32;
         // Each glyph's cluster, as a byte into the paragraph, the span it
         // advances over, and its look.
@@ -1284,6 +1283,11 @@ impl Setter<'_> {
                     rustybuzz::Direction::LeftToRight
                 });
                 let shaped = rustybuzz::shape(face, &[], buffer);
+                // A colour layer that asks for the text's own colour gets
+                // this look's fill, opacity and all: a run's colour where
+                // the emoji is in a run that has one.
+                let foreground = colour_glyphs::font_colour(self.looks[look].fill);
+                let key = self.keys[para.face_of[piece.start]];
                 for (info, position) in shaped
                     .glyph_infos()
                     .iter()
@@ -1292,18 +1296,29 @@ impl Setter<'_> {
                     if outline {
                         let glyph = ttf_parser::GlyphId(info.glyph_id as u16);
                         let x = pen + position.x_offset as f32 * scale;
-                        let y = -(position.y_offset as f32 * scale);
-                        // A glyph that colours itself - a strike's
-                        // picture, layered paints - goes into the line's
-                        // marks instead of its outlines: the words' fill
-                        // would wash its colours out. Anything else is
-                        // an outline in its look's path, as always.
-                        let foreground = rgba(self.looks[look].fill);
-                        if let Some(mark) = self.mark(face, glyph, x, y, em, foreground) {
-                            marks.push(mark);
+                        let y = -(position.y_offset as f32) * scale;
+                        let drawn = colour_glyphs::Glyph {
+                            face,
+                            key,
+                            id: glyph,
+                            x,
+                            y,
+                            em,
+                            foreground,
+                        };
+                        // A glyph in its own colours is laid on as it is;
+                        // any other - or one whose colours cannot be drawn
+                        // - is an outline in its look's path.
+                        if let Some(mark) = self.pictures.mark(&drawn) {
+                            // A look not shown keeps its room alone.
+                            if self.looks[look].opacity > 0.0 {
+                                marks.push(mark);
+                            }
                         } else {
+                            let turn = turn_at(piece.start + info.cluster as usize);
                             let mut outliner = Outliner {
-                                builder: builders[look].get_or_insert_with(PathBuilder::new),
+                                builder: builders[look * turns + turn]
+                                    .get_or_insert_with(PathBuilder::new),
                                 scale,
                                 x,
                                 y,
@@ -1355,7 +1370,9 @@ impl Setter<'_> {
             paths: builders
                 .into_iter()
                 .enumerate()
-                .filter_map(|(look, builder)| Some((look, builder?.finish()?)))
+                .filter_map(|(slot, builder)| {
+                    Some((slot / turns, slot % turns, builder?.finish()?))
+                })
                 .collect(),
             marks,
             width,
@@ -1365,89 +1382,6 @@ impl Setter<'_> {
             descent,
             em,
         }
-    }
-
-    /// A glyph's own colours, at its origin `(x, y)` on the baseline and
-    /// at `em` pixels: its font's bitmap, decoded and boxed to the strike's
-    /// size, or its `COLR` layers outlined in their palette colours, with
-    /// `foreground` for the palette's "the text's own colour". `None` for a
-    /// plain outline - most glyphs - and for a colour glyph this crate does
-    /// not follow, which falls back to its outline as before.
-    fn mark(
-        &self,
-        face: &rustybuzz::Face<'_>,
-        glyph: ttf_parser::GlyphId,
-        x: f32,
-        y: f32,
-        em: f32,
-        foreground: ttf_parser::RgbaColor,
-    ) -> Option<Mark> {
-        if let Some(image) = face.glyph_raster_image(glyph, u16::MAX)
-            && matches!(
-                image.format,
-                ttf_parser::RasterImageFormat::PNG
-                    | ttf_parser::RasterImageFormat::BitmapPremulBgra32
-            )
-            && let Some(pixmap) = bitmap(&image)
-        {
-            // The strike's pixels are in the font's y-up, measured from
-            // the glyph's origin to the bitmap's *bottom* edge - both for
-            // `CBDT` and for `sbix` - while the canvas goes down. `k`
-            // turns a strike pixel into canvas pixels at this size.
-            let k = em / f32::from(image.pixels_per_em.max(1));
-            let height = f32::from(image.height) * k;
-            return Some(Mark::Bitmap {
-                x: x + f32::from(image.x) * k,
-                y: y - (f32::from(image.y) * k) - height,
-                width: f32::from(image.width) * k,
-                height,
-                pixmap,
-            });
-        }
-        let scale = em / face.units_per_em() as f32;
-        let layers = Layering::of(face, glyph, foreground)?;
-        let mut placed = Vec::with_capacity(layers.len());
-        for (glyph_id, colour) in layers {
-            let mut builder = PathBuilder::new();
-            face.outline_glyph(
-                glyph_id,
-                &mut Outliner {
-                    builder: &mut builder,
-                    scale,
-                    x,
-                    y,
-                },
-            );
-            // A layer with no outline paints nothing; the rest still do.
-            if let Some(path) = builder.finish() {
-                placed.push((
-                    path,
-                    Color::from_rgba8(colour.red, colour.green, colour.blue, colour.alpha),
-                ));
-            }
-        }
-        (!placed.is_empty()).then_some(Mark::Layers(placed))
-    }
-}
-
-/// The strike's bitmap, decoded into pixels the canvas can lay over the
-/// words: premultiplied RGBA, whether it arrived as a PNG or as raw
-/// `BGRA`. Colour formats only - a monochrome strike is the outline's
-/// job, and this crate's caller has an outline to fall back to.
-fn bitmap(image: &ttf_parser::RasterGlyphImage<'_>) -> Option<Pixmap> {
-    match image.format {
-        ttf_parser::RasterImageFormat::PNG => Pixmap::decode_png(image.data).ok(),
-        ttf_parser::RasterImageFormat::BitmapPremulBgra32 => {
-            let size = tiny_skia::IntSize::from_wh(image.width.into(), image.height.into())?;
-            let mut rgba = Vec::with_capacity(image.data.len());
-            for pixel in image.data.chunks_exact(4) {
-                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-            }
-            // `from_vec` checks the length, so a strike that lies about
-            // its size comes out `None` rather than skewed.
-            Pixmap::from_vec(rgba, size)
-        }
-        _ => None,
     }
 }
 
@@ -1476,50 +1410,99 @@ fn words(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
 
 /// A separable box blur over premultiplied RGBA, run twice for a soft
 /// falloff. Radius in pixels; zero leaves the picture alone.
+#[cfg(test)]
 fn blur(pixmap: &mut Pixmap, radius: usize) {
-    if radius == 0 {
+    let whole = (0, 0, pixmap.width() as usize, pixmap.height() as usize);
+    blur_within(pixmap, radius, whole);
+}
+
+/// [`blur`] over the part of `pixmap` from `(x0, y0)` to `(x1, y1)`, its
+/// edges held the way the whole picture's are.
+///
+/// The same pixels as blurring everything, when the part reaches at least
+/// `2 * radius + 1` past anything that is not clear (or to the picture's
+/// edge): each of the two runs spreads a pixel `radius` along each axis,
+/// so whatever lies further out is clear before, during and after, and a
+/// clear edge held is the clear picture beyond it. A title's shadow covers
+/// a strip of the frame, and blurring the frame round it was three
+/// quarters of the time a title took to paint.
+fn blur_within(pixmap: &mut Pixmap, radius: usize, (x0, y0, x1, y1): (usize, usize, usize, usize)) {
+    let stride = pixmap.width() as usize;
+    let (x1, y1) = (x1.min(stride), y1.min(pixmap.height() as usize));
+    if radius == 0 || x0 >= x1 || y0 >= y1 {
         return;
     }
-    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    let (width, height) = (x1 - x0, y1 - y0);
+    let window = (2 * radius + 1) as u32;
     let data = pixmap.data_mut();
-    let mut scratch = vec![0u8; data.len()];
+    // The part alone, row after row: what the horizontal run writes and
+    // the vertical one reads.
+    let mut scratch = vec![0u8; width * height * 4];
+    let mut sums = vec![[0u32; 4]; width];
     for _ in 0..2 {
         // Horizontal, into scratch.
         for y in 0..height {
-            let row = y * width * 4;
-            for channel in 0..4 {
-                let mut sum: u32 = 0;
-                let window = (2 * radius + 1) as u32;
-                let at = |x: isize| -> u32 {
-                    let x = x.clamp(0, width as isize - 1) as usize;
-                    u32::from(data[row + x * 4 + channel])
-                };
-                for x in -(radius as isize)..=(radius as isize) {
-                    sum += at(x);
+            let row = &data[((y0 + y) * stride + x0) * 4..((y0 + y) * stride + x1) * 4];
+            let at = |x: isize| -> &[u8] {
+                let x = x.clamp(0, width as isize - 1) as usize;
+                &row[x * 4..x * 4 + 4]
+            };
+            let mut sum = [0u32; 4];
+            for x in -(radius as isize)..=(radius as isize) {
+                for (total, value) in sum.iter_mut().zip(at(x)) {
+                    *total += u32::from(*value);
                 }
-                for x in 0..width {
-                    scratch[row + x * 4 + channel] = (sum / window) as u8;
-                    sum += at(x as isize + radius as isize + 1);
-                    sum -= at(x as isize - radius as isize);
+            }
+            let out = &mut scratch[y * width * 4..(y + 1) * width * 4];
+            for x in 0..width {
+                for channel in 0..4 {
+                    out[x * 4 + channel] = (sum[channel] / window) as u8;
+                }
+                let (incoming, outgoing) = (
+                    at(x as isize + radius as isize + 1),
+                    at(x as isize - radius as isize),
+                );
+                for channel in 0..4 {
+                    sum[channel] += u32::from(incoming[channel]);
+                    sum[channel] -= u32::from(outgoing[channel]);
                 }
             }
         }
-        // Vertical, back into data.
-        for x in 0..width {
-            for channel in 0..4 {
-                let mut sum: u32 = 0;
-                let window = (2 * radius + 1) as u32;
-                let at = |y: isize| -> u32 {
-                    let y = y.clamp(0, height as isize - 1) as usize;
-                    u32::from(scratch[(y * width + x) * 4 + channel])
-                };
-                for y in -(radius as isize)..=(radius as isize) {
-                    sum += at(y);
+        // Vertical, back into data: a running sum for every column at
+        // once, so the part is read a row at a time.
+        let line = |y: isize| -> &[u8] {
+            let y = y.clamp(0, height as isize - 1) as usize;
+            &scratch[y * width * 4..(y + 1) * width * 4]
+        };
+        for column in sums.iter_mut() {
+            *column = [0; 4];
+        }
+        for y in -(radius as isize)..=(radius as isize) {
+            for (column, pixel) in sums.iter_mut().zip(line(y).chunks_exact(4)) {
+                for channel in 0..4 {
+                    column[channel] += u32::from(pixel[channel]);
                 }
-                for y in 0..height {
-                    data[(y * width + x) * 4 + channel] = (sum / window) as u8;
-                    sum += at(y as isize + radius as isize + 1);
-                    sum -= at(y as isize - radius as isize);
+            }
+        }
+        for y in 0..height {
+            let out = &mut data[((y0 + y) * stride + x0) * 4..((y0 + y) * stride + x1) * 4];
+            for (pixel, column) in out.chunks_exact_mut(4).zip(&sums) {
+                for channel in 0..4 {
+                    pixel[channel] = (column[channel] / window) as u8;
+                }
+            }
+            let (incoming, outgoing) = (
+                line(y as isize + radius as isize + 1),
+                line(y as isize - radius as isize),
+            );
+            for ((column, add), take) in sums
+                .iter_mut()
+                .zip(incoming.chunks_exact(4))
+                .zip(outgoing.chunks_exact(4))
+            {
+                for channel in 0..4 {
+                    column[channel] += u32::from(add[channel]);
+                    column[channel] -= u32::from(take[channel]);
                 }
             }
         }
@@ -1535,10 +1518,8 @@ pub fn render(
     width: u32,
     height: u32,
 ) -> Result<Rendered, Error> {
-    let (canvas, block, words) = paint(fonts, style, width, height)?;
-    let png = canvas
-        .encode_png()
-        .map_err(|error| Error::Encode(error.to_string()))?;
+    let (canvas, block, words, runs) = paint(fonts, style, width, height)?;
+    let png = encode_png(&canvas)?;
     Ok(Rendered {
         png,
         width: canvas.width(),
@@ -1549,7 +1530,33 @@ pub fn render(
         block_dx: block.2,
         block_dy: block.3,
         words,
+        runs,
     })
+}
+
+/// [`render`] over a solid `background` (`#rrggbb[aa]`, white for one
+/// that does not parse): the title as it would sit on a picture, as a PNG
+/// of the canvas. For a sample of a look, shown on a card.
+pub fn render_over(
+    fonts: &Fonts,
+    style: &TitleStyle,
+    width: u32,
+    height: u32,
+    background: &str,
+) -> Result<Vec<u8>, Error> {
+    let (title, ..) = paint(fonts, style, width, height)?;
+    let mut canvas =
+        Pixmap::new(title.width(), title.height()).ok_or(Error::Canvas(width, height))?;
+    canvas.fill(colour(background).unwrap_or(Color::WHITE));
+    canvas.draw_pixmap(
+        0,
+        0,
+        title.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    encode_png(&canvas)
 }
 
 /// [`render`], but the pixels rather than a PNG of them: no encoding, and
@@ -1562,7 +1569,7 @@ pub fn render_frame(
     width: u32,
     height: u32,
 ) -> Result<RenderedFrame, Error> {
-    let (canvas, block, words) = paint(fonts, style, width, height)?;
+    let (canvas, block, words, runs) = paint(fonts, style, width, height)?;
     Ok(RenderedFrame {
         rgba: straight_rgba(&canvas),
         width: canvas.width(),
@@ -1573,6 +1580,7 @@ pub fn render_frame(
         block_dx: block.2,
         block_dy: block.3,
         words,
+        runs,
     })
 }
 
@@ -1635,14 +1643,12 @@ impl Ink {
     }
 }
 
+/// What [`paint`] hands back.
+type Painted = (Pixmap, Block, Vec<WordRect>, Vec<Option<WordRect>>);
+
 /// The canvas with the title on it, the block, and every word's box on the
 /// canvas in reading order.
-fn paint(
-    fonts: &Fonts,
-    style: &TitleStyle,
-    width: u32,
-    height: u32,
-) -> Result<(Pixmap, Block, Vec<WordRect>), Error> {
+fn paint(fonts: &Fonts, style: &TitleStyle, width: u32, height: u32) -> Result<Painted, Error> {
     // The frame's canvas, for a title with nothing to paint; one with ink
     // gets a canvas as big as its ink needs, below.
     let empty = Pixmap::new(width, height).ok_or(Error::Canvas(width, height))?;
@@ -1653,6 +1659,7 @@ fn paint(
 
     // The title's own look and its runs', and which each byte is in.
     let (looks, look_of) = looks_of(style);
+    let turn_of = turns_of(&style.content, style.finish.as_ref());
     let casting = fonts.cast_looks(style, &looks, &look_of)?;
     let own = {
         let (data, index) = &casting.faces[0];
@@ -1660,13 +1667,21 @@ fn paint(
     };
     // A borrowed face that will not parse sets its characters in the
     // style's own: boxes, but the line still holds together.
-    let faces: Vec<rustybuzz::Face<'_>> = casting
+    let own_key = {
+        let (data, index) = &casting.faces[0];
+        FaceKey::of((**data).as_ref(), *index)
+    };
+    let (faces, keys): (Vec<rustybuzz::Face<'_>>, Vec<FaceKey>) = casting
         .faces
         .iter()
         .map(|(data, index)| {
-            rustybuzz::Face::from_slice((**data).as_ref(), *index).unwrap_or_else(|| own.clone())
+            let bytes = (**data).as_ref();
+            match rustybuzz::Face::from_slice(bytes, *index) {
+                Some(face) => (face, FaceKey::of(bytes, *index)),
+                None => (own.clone(), own_key),
+            }
         })
-        .collect();
+        .unzip();
     // A line's metrics are its looks' own faces', whatever they borrow:
     // the pitch and the block should not jump because one character came
     // from elsewhere. A title in one look is the style's face's.
@@ -1721,12 +1736,15 @@ fn paint(
 
     // Shape every line with the pen at the origin; placement comes after,
     // once the block's width is known. Each look's colour goes along: a
-    // `COLR` palette entry of 0xFFFF means "paint it with the text's own".
+    // colour glyph's layer that asks for the text's own colour takes it.
     let setter = Setter {
         faces: &faces,
+        keys: &keys,
+        pictures: &fonts.pictures,
         em,
         tracking,
         looks: &looks,
+        turns: style.finish.as_ref().map_or(0, |finish| finish.turns.len()),
         metrics: &metrics,
     };
     let lines: Vec<Line> = style
@@ -1740,6 +1758,7 @@ fn paint(
                 bidi: ParagraphBidiInfo::new(text, None),
                 face_of,
                 look_of: look_of.get(at..at + text.len()).unwrap_or(&[]),
+                turn_of: turn_of.get(at..at + text.len()).unwrap_or(&[]),
             };
             setter.wrap(&para, wrap_w)
         })
@@ -1747,7 +1766,12 @@ fn paint(
     let words_w = lines.iter().map(|line| line.width).fold(0.0, f32::max);
     if words_w <= 0.0 || lines.is_empty() {
         // Nothing to paint: an empty, valid canvas.
-        return Ok((empty, (0, 0, 0, 0), Vec::new()));
+        return Ok((
+            empty,
+            (0, 0, 0, 0),
+            Vec::new(),
+            vec![None; style.runs.len()],
+        ));
     }
     // Each baseline below the first by the pitch of the bigger of the two
     // lines it sits between, so a line with a big word in it pushes its
@@ -1811,7 +1835,21 @@ fn paint(
     // baseline. A word's box rides the same indent and baseline, in
     // reading order - a line that paints its glyphs' own colours has no
     // path to place but still has words.
-    let mut placed: Vec<PathBuilder> = looks.iter().map(|_| PathBuilder::new()).collect();
+    // With a finish the letters are told apart further: by the colour each
+    // takes in turn, and by line where the fill runs line by line.
+    let turns = setter.turns.max(1);
+    let by_line = style
+        .finish
+        .as_ref()
+        .and_then(|finish| finish.blend.as_ref())
+        .is_some_and(|blend| !blend.whole);
+    let rows = if by_line { lines.len() } else { 1 };
+    let slot = |row: usize, look: usize, turn: usize| {
+        (if by_line { row } else { 0 } * looks.len() + look) * turns + turn
+    };
+    let mut placed: Vec<PathBuilder> = (0..rows * looks.len() * turns)
+        .map(|_| PathBuilder::new())
+        .collect();
     // A look's ruled lines in its own face's metrics, at its own size, so
     // they sit where the face's designer put them; an em-based guess for
     // a face that does not say.
@@ -1822,13 +1860,14 @@ fn paint(
             let face = &faces[face];
             let em = em * look.scale;
             let upem = face.units_per_em() as f32;
-            let metric = |m: Option<ttf_parser::LineMetrics>, fallback: f32| {
-                m.map_or((fallback, (em * 0.05).max(1.0)), |m| {
-                    (
-                        -f32::from(m.position) / upem * em,
-                        (f32::from(m.thickness).abs() / upem * em).max(1.0),
-                    )
-                })
+            // `(offset below the baseline, thickness)`: never thinner than
+            // a pixel, and a thickness a face gives as negative by its size.
+            let metric = |line: Option<ttf_parser::LineMetrics>, fallback: f32| match line {
+                Some(line) => (
+                    -f32::from(line.position) / upem * em,
+                    (f32::from(line.thickness).abs() / upem * em).max(1.0),
+                ),
+                None => (fallback, (em * 0.05).max(1.0)),
             };
             [
                 metric(face.underline_metrics(), em * 0.1),
@@ -1840,12 +1879,12 @@ fn paint(
     for (row, line) in lines.iter().enumerate() {
         let indent = indent_of(line);
         let baseline = baseline_of(row);
-        for (look, path) in &line.paths {
+        for (look, turn, path) in &line.paths {
             let path = path
                 .clone()
                 .transform(Transform::from_translate(left + indent, baseline))
                 .expect("a translated glyph path stays finite");
-            placed[*look].push_path(&path);
+            placed[slot(row, *look, *turn)].push_path(&path);
         }
         // Rules share the glyphs' fill, outline and shadow.
         for &(look, start_x, end_x) in &line.stretches {
@@ -1860,7 +1899,7 @@ fn paint(
                         thickness,
                     )
                 {
-                    placed[look].push_rect(rect);
+                    placed[slot(row, look, 0)].push_rect(rect);
                 }
             }
         }
@@ -1874,10 +1913,87 @@ fn paint(
             });
         }
     }
-    let words: Vec<(usize, Path)> = placed
+    // Each run's box: every stretch of it, on every line, at its own size.
+    let mut run_rects: Vec<Option<Rect>> = vec![None; style.runs.len()];
+    for (row, line) in lines.iter().enumerate() {
+        let (indent, baseline) = (indent_of(line), baseline_of(row));
+        for &(look, start_x, end_x) in &line.stretches {
+            let Some(run) = looks[look].run else {
+                continue;
+            };
+            let (ascent, descent) = metrics[look];
+            let Some(rect) = Rect::from_ltrb(
+                left + indent + start_x,
+                baseline - ascent,
+                (left + indent + end_x).max(left + indent + start_x + 1.0),
+                baseline + descent,
+            ) else {
+                continue;
+            };
+            let held = &mut run_rects[run];
+            *held = Some(match held.take() {
+                Some(was) => Rect::from_ltrb(
+                    was.left().min(rect.left()),
+                    was.top().min(rect.top()),
+                    was.right().max(rect.right()),
+                    was.bottom().max(rect.bottom()),
+                )
+                .unwrap_or(was),
+                None => rect,
+            });
+        }
+    }
+    let mut words: Vec<Piece> = placed
         .into_iter()
         .enumerate()
-        .filter_map(|(look, builder)| Some((look, builder.finish()?)))
+        .filter_map(|(slot, builder)| {
+            let path = builder.finish()?;
+            Some((slot, path))
+        })
+        .map(|(slot, path)| Piece {
+            row: slot / turns / looks.len(),
+            look: slot / turns % looks.len(),
+            turn: slot % turns,
+            across: path.bounds(),
+            path,
+        })
+        .collect();
+    // A blend runs across everything on its line, not each piece alone.
+    if style.finish.is_some() {
+        let mut across: Vec<Option<Rect>> = vec![None; rows];
+        for piece in &words {
+            let held = &mut across[piece.row];
+            *held = held.map_or(Some(piece.across), |held| held.join(&piece.across));
+        }
+        for piece in &mut words {
+            piece.across = across[piece.row].unwrap_or(piece.across);
+        }
+    }
+    // The boxes behind the runs that have one: each stretch of such a run
+    // on a line, its glyphs' advance across and its own face's height
+    // down, with air round it in proportion to its size.
+    let run_plates: Vec<(Color, Rect, f32)> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(row, line)| {
+            let (indent, baseline) = (indent_of(line), baseline_of(row));
+            let (looks, metrics) = (&looks, &metrics);
+            line.stretches
+                .iter()
+                .filter_map(move |&(look, start_x, end_x)| {
+                    let fill = looks[look].plate?;
+                    let em = em * looks[look].scale;
+                    let (ascent, descent) = metrics[look];
+                    let (air_x, air_y) = (em * 0.18, em * 0.08);
+                    let rect = Rect::from_xywh(
+                        left + indent + start_x - air_x,
+                        baseline - ascent - air_y,
+                        end_x - start_x + 2.0 * air_x,
+                        ascent + descent + 2.0 * air_y,
+                    )?;
+                    Some((fill, rect, em * 0.25))
+                })
+        })
         .collect();
 
     // Everything about to be painted, in the frame's pixels: the plate,
@@ -1895,10 +2011,46 @@ fn paint(
         .and_then(|_| Rect::from_xywh(outer_left, (frame_h - outer_h) / 2.0, outer_w, outer_h));
     // A pixel more than the edges, for the anti-aliasing either side.
     let mut ink = Ink(None);
-    if let Some(rect) = plate_rect {
+    // A plate the finish cuts: one a line, or the block's with its sides
+    // leaning, its top lowered or an edge round it.
+    let cut = style
+        .finish
+        .as_ref()
+        .and_then(|finish| finish.plate.as_ref());
+    let cut_plates: Vec<Rect> = match (cut, plate_rect) {
+        (Some(cut), Some(_)) if cut.by_line => {
+            let air_x = (style.background_padding_x.max(0.0) as f32) * frame_h;
+            let air_y = (style.background_padding_y.max(0.0) as f32) * frame_h;
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.width > 0.0)
+                .filter_map(|(row, line)| {
+                    let (x, baseline) = (left + indent_of(line), baseline_of(row));
+                    Rect::from_ltrb(
+                        x - air_x,
+                        baseline - line.ascent - air_y,
+                        x + line.width + air_x,
+                        baseline + line.descent + air_y,
+                    )
+                })
+                .map(|rect| cut.cut(rect))
+                .collect()
+        }
+        (Some(cut), Some(rect)) => vec![cut.cut(rect)],
+        _ => Vec::new(),
+    };
+    if let Some(cut) = cut {
+        for rect in &cut_plates {
+            ink.add(*rect, (0.0, 0.0), cut.reach(*rect, em));
+        }
+    } else if let Some(rect) = plate_rect {
         ink.add(rect, (0.0, 0.0), 1.0);
     }
-    for (look, path) in &words {
+    for (_, rect, _) in &run_plates {
+        ink.add(*rect, (0.0, 0.0), 1.0);
+    }
+    for Piece { look, path, .. } in &words {
         let edge = if stroke_w > 0.0 && looks[*look].edge.is_some() {
             stroke_w
         } else {
@@ -1908,6 +2060,13 @@ fn paint(
         if style.shadow {
             // The blur is a box run twice, so it spreads twice its radius.
             ink.add(path.bounds(), shadow_offset, 2.0 * shadow_blur as f32 + 1.0);
+        }
+        for (by, reach) in style
+            .finish
+            .iter()
+            .flat_map(|finish| finish.reaches(stroke_w, em))
+        {
+            ink.add(path.bounds(), by, reach + 1.0);
         }
     }
     for (row, line) in lines.iter().enumerate() {
@@ -1948,6 +2107,17 @@ fn paint(
         word.x += margin_x as i32;
         word.y += margin_y as i32;
     }
+    let run_rects: Vec<Option<WordRect>> = run_rects
+        .into_iter()
+        .map(|rect| {
+            rect.map(|rect| WordRect {
+                x: (rect.left() + shift_x).round() as i32,
+                y: (rect.top() + shift_y).round() as i32,
+                width: rect.width().round() as u32,
+                height: rect.height().round() as u32,
+            })
+        })
+        .collect();
 
     let mut paint = Paint {
         anti_alias: true,
@@ -1960,11 +2130,39 @@ fn paint(
     {
         paint.set_color(fill);
         let radius = (style.background_radius.max(0.0) as f32) * frame_h;
+        if let Some(cut) = cut {
+            for rect in &cut_plates {
+                cut.paint(&mut canvas, *rect, fill, radius, em, (shift_x, shift_y));
+            }
+        }
+        let rect = if cut.is_some() { None } else { Some(rect) };
         let mut plate_path = PathBuilder::new();
-        push_rounded_rect(&mut plate_path, rect, radius);
+        if let Some(rect) = rect {
+            push_rounded_rect(&mut plate_path, rect, radius);
+        }
         if let Some(plate_path) = plate_path.finish() {
             canvas.fill_path(&plate_path, &paint, FillRule::Winding, shift, None);
         }
+    }
+    // The runs' own boxes, over it and under the words.
+    for (fill, rect, radius) in &run_plates {
+        paint.set_color(*fill);
+        let mut plate_path = PathBuilder::new();
+        push_rounded_rect(&mut plate_path, *rect, *radius);
+        if let Some(plate_path) = plate_path.finish() {
+            canvas.fill_path(&plate_path, &paint, FillRule::Winding, shift, None);
+        }
+    }
+
+    let letters = Letters {
+        pieces: &words,
+        looks: &looks,
+        em,
+        stroke: stroke_w,
+        shift: (shift_x, shift_y),
+    };
+    if let Some(finish) = &style.finish {
+        letters.shadows(finish, &mut canvas);
     }
 
     // The shadow: the words again, offset down and right, black, blurred on
@@ -1978,106 +2176,111 @@ fn paint(
             anti_alias: true,
             ..Paint::default()
         };
-        shade.set_color(Color::from_rgba8(0, 0, 0, 150));
         let offset =
             Transform::from_translate(shadow_offset.0 + shift_x, shadow_offset.1 + shift_y);
-        for (_, path) in &words {
+        // A look half shown casts half the shadow, one not shown none.
+        for Piece { look, path, .. } in &words {
+            let alpha = (150.0 * looks[*look].opacity).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            shade.set_color(Color::from_rgba8(0, 0, 0, alpha));
             layer.fill_path(path, &shade, FillRule::Winding, offset, None);
         }
-        blur(&mut layer, shadow_blur);
-        canvas.draw_pixmap(
-            0,
-            0,
-            layer.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
+        // Only where the shadow can reach: the words' bounds, moved as the
+        // shadow is, and the blur's spread past them; see `blur_within`.
+        // A pixel more each way for the antialiasing's fringe.
+        let reach = 2.0 * shadow_blur as f32 + 2.0;
+        let (left, top, right, bottom) = words.iter().fold(
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+            |(left, top, right, bottom), piece| {
+                let bounds = piece.path.bounds();
+                (
+                    left.min(bounds.left()),
+                    top.min(bounds.top()),
+                    right.max(bounds.right()),
+                    bottom.max(bounds.bottom()),
+                )
+            },
         );
-    }
-
-    // The outline, under the fill so only its outer half shows - which is
-    // why it is drawn at twice the asked-for width. Every look's outline
-    // goes down before any fill, so one word's outline never covers its
-    // neighbour's letters.
-    if stroke_w > 0.0 {
-        let stroke = Stroke {
-            width: stroke_w * 2.0,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
+        let (dx, dy) = (shadow_offset.0 + shift_x, shadow_offset.1 + shift_y);
+        let clamp_x = |value: f32| value.clamp(0.0, layer.width() as f32) as usize;
+        let clamp_y = |value: f32| value.clamp(0.0, layer.height() as f32) as usize;
+        let part = (
+            clamp_x((left + dx - reach).floor()),
+            clamp_y((top + dy - reach).floor()),
+            clamp_x((right + dx + reach).ceil()),
+            clamp_y((bottom + dy + reach).ceil()),
+        );
+        #[cfg(test)]
+        let part = if tests::WHOLE_SHADOW.with(std::cell::Cell::get) {
+            (0, 0, layer.width() as usize, layer.height() as usize)
+        } else {
+            part
         };
-        for (look, path) in &words {
-            if let Some(edge) = looks[*look].edge {
-                paint.set_color(edge);
-                canvas.stroke_path(path, &paint, &stroke, shift, None);
-            }
+        blur_within(&mut layer, shadow_blur, part);
+        // Laid down over that part alone: the rest of the layer is clear,
+        // and clear over the canvas leaves it as it was.
+        let (x0, y0, x1, y1) = part;
+        if let Some(rect) =
+            tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32)
+            && let Some(piece) = layer.clone_rect(rect)
+        {
+            canvas.draw_pixmap(
+                x0 as i32,
+                y0 as i32,
+                piece.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
         }
     }
 
-    // The words, each look in its own colour.
-    for (look, path) in &words {
-        paint.set_color(looks[*look].fill);
-        canvas.fill_path(path, &paint, FillRule::Winding, shift, None);
+    if let Some(finish) = &style.finish {
+        letters.depth(finish, &mut canvas);
+        letters.outlines(finish, &mut canvas);
+        letters.fill(finish, &mut canvas);
+    } else {
+        // The outline, under the fill so only its outer half shows - which is
+        // why it is drawn at twice the asked-for width. Every look's outline
+        // goes down before any fill, so one word's outline never covers its
+        // neighbour's letters.
+        if stroke_w > 0.0 {
+            let stroke = Stroke {
+                width: stroke_w * 2.0,
+                line_join: LineJoin::Round,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            for Piece { look, path, .. } in &words {
+                if let Some(edge) = looks[*look].edge {
+                    paint.set_color(edge);
+                    canvas.stroke_path(path, &paint, &stroke, shift, None);
+                }
+            }
+        }
+
+        // The words, each look in its own colour.
+        for Piece { look, path, .. } in &words {
+            paint.set_color(looks[*look].fill);
+            canvas.fill_path(path, &paint, FillRule::Winding, shift, None);
+        }
     }
 
-    // The glyphs that paint their own colours - an emoji's picture, a
-    // layered face's paints - over the words: their colours are their
-    // own, so the fill cannot have them. No shadow and no outline round
-    // them either; they are pictures, and a box would be a box.
-    // https://github.com/jub0t/Concat/issues/276
+    // Last, over everything - plate, shadow, outlines, fills and rules -
+    // the glyphs in their own colours, line by line: nothing of the
+    // title's look is painted over them.
     for (row, line) in lines.iter().enumerate() {
-        if line.marks.is_empty() {
-            continue;
-        }
-        let indent = indent_of(line);
-        let baseline = baseline_of(row);
-        let placed = Transform::from_translate(left + indent + shift_x, baseline + shift_y);
-        for mark in &line.marks {
-            match mark {
-                Mark::Bitmap {
-                    x,
-                    y,
-                    width,
-                    height,
-                    pixmap,
-                } => {
-                    let scale_x = *width / pixmap.width() as f32;
-                    let scale_y = *height / pixmap.height() as f32;
-                    canvas.draw_pixmap(
-                        0,
-                        0,
-                        pixmap.as_ref(),
-                        &PixmapPaint {
-                            // A strike is drawn far bigger than it lands;
-                            // nearest would stair-step its round edges.
-                            quality: FilterQuality::Bilinear,
-                            ..PixmapPaint::default()
-                        },
-                        Transform::from_row(
-                            scale_x,
-                            0.0,
-                            0.0,
-                            scale_y,
-                            left + indent + *x + shift_x,
-                            baseline + *y + shift_y,
-                        ),
-                        None,
-                    );
-                }
-                Mark::Layers(layers) => {
-                    for (path, layer_colour) in layers {
-                        paint.set_color(*layer_colour);
-                        canvas.fill_path(path, &paint, FillRule::Winding, placed, None);
-                    }
-                }
-            }
-        }
+        let origin = (left + indent_of(line) + shift_x, baseline_of(row) + shift_y);
+        colour_glyphs::lay(&mut canvas, &line.marks, origin);
     }
 
     Ok((
         canvas,
         (outer_w.round() as u32, outer_h.round() as u32, block_dx, 0),
         word_rects,
+        run_rects,
     ))
 }
 
@@ -2116,6 +2319,26 @@ fn push_rounded_rect(builder: &mut PathBuilder, rect: Rect, radius: f32) {
 // ── shapes ───────────────────────────────────────────────────────────────────
 //
 /// tiny-skia keeps premultiplied pixels; a frame carries straight alpha.
+/// `canvas` as a PNG, straight alpha, compressed the fast way.
+///
+/// A title's canvas is a frame or more of mostly clear pixels, and
+/// tiny-skia's own encoder deflates it at the default level: measured on
+/// an M5, that was over half of the time a 1080p title took to paint.
+/// The PNG holds the same pixels either way; this one is a little larger.
+fn encode_png(canvas: &Pixmap) -> Result<Vec<u8>, Error> {
+    let rgba = straight_rgba(canvas);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, canvas.width(), canvas.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&rgba))
+        .map_err(|error| Error::Encode(error.to_string()))?;
+    Ok(png)
+}
+
 fn straight_rgba(canvas: &Pixmap) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(canvas.pixels().len() * 4);
     for pixel in canvas.pixels() {
@@ -2133,6 +2356,131 @@ fn straight_rgba(canvas: &Pixmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// Blur and lay the whole shadow layer, as titles were painted
+        /// before `blur_within`: the reference the bounded shadow is held to.
+        pub(super) static WHOLE_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The blur as it was first written, a channel and a column at a time.
+    fn blur_as_written(pixmap: &mut Pixmap, radius: usize) {
+        let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+        let data = pixmap.data_mut();
+        let mut scratch = vec![0u8; data.len()];
+        let window = (2 * radius + 1) as u32;
+        for _ in 0..2 {
+            for y in 0..height {
+                let row = y * width * 4;
+                for channel in 0..4 {
+                    let at = |x: isize| -> u32 {
+                        u32::from(data[row + x.clamp(0, width as isize - 1) as usize * 4 + channel])
+                    };
+                    let mut sum: u32 = (-(radius as isize)..=radius as isize).map(at).sum();
+                    for x in 0..width {
+                        scratch[row + x * 4 + channel] = (sum / window) as u8;
+                        sum += at(x as isize + radius as isize + 1);
+                        sum -= at(x as isize - radius as isize);
+                    }
+                }
+            }
+            for x in 0..width {
+                for channel in 0..4 {
+                    let at = |y: isize| -> u32 {
+                        u32::from(
+                            scratch[(y.clamp(0, height as isize - 1) as usize * width + x) * 4
+                                + channel],
+                        )
+                    };
+                    let mut sum: u32 = (-(radius as isize)..=radius as isize).map(at).sum();
+                    for y in 0..height {
+                        data[(y * width + x) * 4 + channel] = (sum / window) as u8;
+                        sum += at(y as isize + radius as isize + 1);
+                        sum -= at(y as isize - radius as isize);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A title's PNG holds exactly the pixels painted for it.
+    #[test]
+    fn the_png_holds_the_painted_pixels() {
+        let fonts = Fonts::new();
+        let look = style("Kept on disk");
+        let painted = render_frame(&fonts, &look, 640, 360).unwrap();
+        let written = render(&fonts, &look, 640, 360).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&written.png))
+            .read_info()
+            .expect("a PNG");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+        let info = reader.next_frame(&mut pixels).expect("decodes");
+        assert_eq!((info.width, info.height), (written.width, written.height));
+        assert!(pixels[..info.buffer_size()] == painted.rgba[..]);
+    }
+
+    /// The blur reworked a row at a time is the blur as written, to the
+    /// byte, over noise at several radii.
+    #[test]
+    fn the_blur_is_the_blur_it_was() {
+        let mut seed = 0x2545_f491_u32;
+        let mut noise = Pixmap::new(97, 61).expect("a pixmap");
+        for byte in noise.data_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        for radius in [1, 2, 5, 9, 40] {
+            let (mut ours, mut written) = (noise.clone(), noise.clone());
+            blur(&mut ours, radius);
+            blur_as_written(&mut written, radius);
+            assert!(ours.data() == written.data(), "radius {radius}");
+        }
+    }
+
+    /// A shadow blurred and laid over its own part of the frame paints the
+    /// same title, to the byte, as one blurred over the whole frame - in
+    /// every alignment, size and shape of block, at the frame's edges too.
+    #[test]
+    fn a_bounded_shadow_paints_the_same_title() {
+        let fonts = Fonts::new();
+        let mut looks = Vec::new();
+        for align in [Align::Left, Align::Center, Align::Right] {
+            for (content, size) in [
+                ("A caption on one line", 0.05),
+                ("Two lines\nof words", 0.09),
+                (
+                    "Wider than the whole frame, so it runs off both edges of it",
+                    0.2,
+                ),
+            ] {
+                looks.push(TitleStyle {
+                    align,
+                    font_size: size,
+                    ..style(content)
+                });
+            }
+        }
+        looks.push(TitleStyle {
+            stroke_width: 0.01,
+            background: "#202020".to_owned(),
+            ..style("Plated and outlined")
+        });
+        for look in &looks {
+            for (width, height) in [(640, 360), (1080, 1920)] {
+                WHOLE_SHADOW.with(|whole| whole.set(true));
+                let whole = render_frame(&fonts, look, width, height).unwrap();
+                WHOLE_SHADOW.with(|whole| whole.set(false));
+                let bounded = render_frame(&fonts, look, width, height).unwrap();
+                assert!(
+                    whole.rgba == bounded.rgba,
+                    "{:?} at {width}x{height}",
+                    look.content
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_font_file_names_its_family_and_anything_else_names_none() {
@@ -2185,28 +2533,7 @@ mod tests {
             max_width: 0.0,
             max_height: 0.0,
             runs: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn decorations_change_pixels_without_moving_the_text() {
-        let fonts = Fonts::new();
-        let plain = style("First line\nSecond line");
-        let base = render_frame(&fonts, &plain, 640, 360).unwrap();
-        for (underline, strikethrough) in [(true, false), (false, true), (true, true)] {
-            let decorated = TitleStyle {
-                underline,
-                strikethrough,
-                ..plain.clone()
-            };
-            let painted = render_frame(&fonts, &decorated, 640, 360).unwrap();
-            assert_ne!(painted.rgba, base.rgba);
-            assert_eq!(painted.words, base.words);
-            assert_eq!(painted.block_width, base.block_width);
-            assert_eq!(painted.block_height, base.block_height);
-            // The PNG export path and live preview share the same painter.
-            let exported = render(&fonts, &decorated, 640, 360).unwrap();
-            assert_eq!(exported.words, painted.words);
+            finish: None,
         }
     }
 
@@ -2232,6 +2559,69 @@ mod tests {
 
     fn is_white(r: u8, g: u8, b: u8) -> bool {
         r > 200 && g > 200 && b > 200
+    }
+
+    fn is_red(r: u8, g: u8, b: u8) -> bool {
+        r > 180 && g < 80 && b < 80
+    }
+
+    /// A run's plate is a box behind that run's word alone: blue round
+    /// "Make", none round "this".
+    #[test]
+    fn a_run_s_plate_is_behind_its_word_alone() {
+        let fonts = Fonts::new();
+        let mut styled = style("Make this");
+        styled.shadow = false;
+        styled.runs = vec![TitleRun {
+            start: 0,
+            end: 4,
+            plate: Some("#0000ff".into()),
+            ..TitleRun::default()
+        }];
+        let frame = render_frame(&fonts, &styled, 640, 360).expect("renders");
+        let (make, this) = (frame.words[0], frame.words[1]);
+        let is_blue = |r: u8, g: u8, b: u8| r < 60 && g < 60 && b > 200;
+        assert!(pixels_in(&frame, make, is_blue) > 50, "a box behind it");
+        assert!(pixels_in(&frame, make, is_white) > 50, "the word over it");
+        // Its far side's air may reach the next word's first pixels.
+        let inside = WordRect {
+            x: this.x + this.width as i32 / 4,
+            width: this.width / 2,
+            ..this
+        };
+        assert_eq!(
+            pixels_in(&frame, inside, is_blue),
+            0,
+            "none behind the rest"
+        );
+        let plain = render_frame(&fonts, &style("Make this"), 640, 360).expect("renders");
+        assert_eq!(plain.words, frame.words, "the words sit where they did");
+    }
+
+    /// A run at no opacity is not drawn and keeps its room; its box is
+    /// given, round its own characters.
+    #[test]
+    fn a_run_not_shown_keeps_its_room_and_its_box_is_given() {
+        let fonts = Fonts::new();
+        let mut styled = style("Make this");
+        styled.runs = vec![TitleRun {
+            start: 0,
+            end: 4,
+            opacity: Some(0.0),
+            ..TitleRun::default()
+        }];
+        let frame = render_frame(&fonts, &styled, 640, 360).expect("renders");
+        let (make, this) = (frame.words[0], frame.words[1]);
+        assert_eq!(pixels_in(&frame, make, |_, _, _| true), 0, "nothing drawn");
+        assert!(pixels_in(&frame, this, is_white) > 50, "the rest is");
+        let plain = render_frame(&fonts, &style("Make this"), 640, 360).expect("renders");
+        assert_eq!(plain.words, frame.words, "the words sit where they did");
+        let run = frame.runs[0].expect("the run's box");
+        assert!(run.x <= make.x + 1 && run.x + run.width as i32 >= make.x + make.width as i32 - 1);
+        assert!(
+            run.x + (run.width as i32) < this.x,
+            "round its own word alone"
+        );
     }
 
     /// "Make" in red, "this" in the title's white: each word is painted in
@@ -2950,7 +3340,12 @@ mod tests {
         }
         let (data, index) = &casting.faces[face_of[0]];
         let lent = ttf_parser::Face::parse((**data).as_ref(), *index).expect("parses");
-        assert!(draws(&lent, '漢').is_some() && draws(&lent, '字').is_some());
+        for ch in ['漢', '字'] {
+            assert!(
+                colour_glyphs::rendition(&lent, ch).is_some(),
+                "the face lent for 漢 draws {ch} too"
+            );
+        }
         assert_eq!(face_of[0], face_of['漢'.len_utf8()], "one face for the run");
     }
 
@@ -3027,252 +3422,5 @@ mod tests {
         let plated = render(&fonts, &plated, 640, 360).expect("renders");
         assert!(plated.block_width > one.block_width);
         assert!(plated.block_height > one.block_height);
-    }
-
-    // ── colour emoji: https://github.com/jub0t/Concat/issues/276 ──
-
-    /// The solid pixels whose colour passes: the words are white and
-    /// their shadow and outline grey, so anything that passes is a
-    /// picture's own.
-    fn coloured_pixels(png: &[u8], passes: impl Fn(u8, u8, u8) -> bool) -> usize {
-        let pixmap = Pixmap::decode_png(png).expect("our own PNG decodes");
-        pixmap
-            .pixels()
-            .iter()
-            .filter(|p| p.alpha() > 200 && passes(p.red(), p.green(), p.blue()))
-            .count()
-    }
-
-    fn is_red(r: u8, g: u8, b: u8) -> bool {
-        r > 150 && g < 90 && b < 90
-    }
-
-    fn is_blue(r: u8, g: u8, b: u8) -> bool {
-        b > 150 && r < 90 && g < 90
-    }
-
-    /// The font's bytes with `extra` tables in the directory: laid out
-    /// four bytes at a time as a sfnt likes, the directory in tag order,
-    /// checksums summed. Enough for a test to give a real face tables it
-    /// does not carry.
-    fn with_tables(base: &[u8], extra: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let tables = usize::from(u16::from_be_bytes([base[4], base[5]]));
-        let mut entries: Vec<(Vec<u8>, &[u8])> = Vec::with_capacity(tables + extra.len());
-        for index in 0..tables {
-            let at = 12 + index * 16;
-            let word = |at: usize| {
-                u32::from_be_bytes(base[at..at + 4].try_into().expect("four bytes")) as usize
-            };
-            let (offset, length) = (word(at + 8), word(at + 12));
-            entries.push((base[at..at + 4].to_vec(), &base[offset..offset + length]));
-        }
-        entries.extend(extra.iter().map(|(tag, data)| (tag.to_vec(), *data)));
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let count = entries.len() as u16;
-        let entry_selector = (u16::BITS - 1 - count.leading_zeros()) as u16;
-        let search_range = 16u16 << entry_selector;
-        let mut out = Vec::new();
-        out.extend_from_slice(&base[..4]); // the sfnt version
-        out.extend_from_slice(&count.to_be_bytes());
-        out.extend_from_slice(&search_range.to_be_bytes());
-        out.extend_from_slice(&entry_selector.to_be_bytes());
-        out.extend_from_slice(&(count * 16 - search_range).to_be_bytes());
-
-        // Each table padded to four bytes, as a sfnt likes.
-        let padded: Vec<usize> = entries.iter().map(|(_, d)| (d.len() + 3) & !3).collect();
-        let mut offsets = Vec::with_capacity(entries.len());
-        let mut next = 12 + entries.len() * 16;
-        for len in &padded {
-            offsets.push(next);
-            next += len;
-        }
-        for ((tag, data), offset) in entries.iter().zip(&offsets) {
-            let mut sum = 0u32;
-            for word in data.chunks(4) {
-                let mut bytes = [0u8; 4];
-                bytes[..word.len()].copy_from_slice(word);
-                sum = sum.wrapping_add(u32::from_be_bytes(bytes));
-            }
-            out.extend_from_slice(tag);
-            out.extend_from_slice(&sum.to_be_bytes());
-            out.extend_from_slice(&(*offset as u32).to_be_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        }
-        for ((_, data), len) in entries.iter().zip(&padded) {
-            out.extend_from_slice(data);
-            out.resize(out.len() + (len - data.len()), 0);
-        }
-        out
-    }
-
-    /// The bundled face with `COLR` and `CPAL` laid over it: the glyph
-    /// for `A` painted as two layered outlines - `L` in the palette's
-    /// red, `I` in its blue. A colour face in the bytes a colour face
-    /// ships, cut from a font the test already carries, so it runs on a
-    /// machine with no fonts installed at all.
-    fn layered_face() -> Vec<u8> {
-        let face = ttf_parser::Face::parse(BUNDLED[0], 0).expect("the bundled face parses");
-        let base = face.glyph_index('A').expect("an A").0;
-        let first = face.glyph_index('L').expect("an L").0;
-        let second = face.glyph_index('I').expect("an I").0;
-
-        // COLR v0: a 14-byte header, one base glyph, two layers.
-        let mut colr = Vec::new();
-        colr.extend_from_slice(&0u16.to_be_bytes()); // version
-        colr.extend_from_slice(&1u16.to_be_bytes()); // numBaseGlyphRecords
-        colr.extend_from_slice(&14u32.to_be_bytes()); // baseGlyphRecordsOffset
-        colr.extend_from_slice(&20u32.to_be_bytes()); // layerRecordsOffset
-        colr.extend_from_slice(&2u16.to_be_bytes()); // numLayerRecords
-        colr.extend_from_slice(&base.to_be_bytes());
-        colr.extend_from_slice(&0u16.to_be_bytes()); // firstLayerIndex
-        colr.extend_from_slice(&2u16.to_be_bytes()); // numLayers
-        colr.extend_from_slice(&first.to_be_bytes());
-        colr.extend_from_slice(&0u16.to_be_bytes()); // palette entry: red
-        colr.extend_from_slice(&second.to_be_bytes());
-        colr.extend_from_slice(&1u16.to_be_bytes()); // palette entry: blue
-
-        // CPAL v0: one palette of two entries, records at byte 14 - just
-        // after the header's 12 bytes and the one palette index.
-        let mut cpal = Vec::new();
-        cpal.extend_from_slice(&0u16.to_be_bytes()); // version
-        cpal.extend_from_slice(&2u16.to_be_bytes()); // numPaletteEntries
-        cpal.extend_from_slice(&1u16.to_be_bytes()); // numPalettes
-        cpal.extend_from_slice(&2u16.to_be_bytes()); // numColorRecords
-        cpal.extend_from_slice(&14u32.to_be_bytes()); // colorRecordsArrayOffset
-        cpal.extend_from_slice(&0u16.to_be_bytes()); // colorRecordIndices[0]
-        cpal.extend_from_slice(&[0, 0, 255, 255]); // red: blue, green, red, alpha
-        cpal.extend_from_slice(&[255, 0, 0, 255]); // blue
-
-        with_tables(BUNDLED[0], &[(&b"COLR"[..], &colr), (&b"CPAL"[..], &cpal)])
-    }
-
-    /// A font set with no system fonts at all: the layered face and the
-    /// bundled weights around it, no more.
-    fn layered_fonts() -> Fonts {
-        let mut db = fontdb::Database::new();
-        db.load_font_data(layered_face());
-        for face in &BUNDLED[1..] {
-            db.load_font_data(face.to_vec());
-        }
-        // None of the weights around it is a regular, so a regular in
-        // the database is the layered face - if it parsed at all.
-        assert!(
-            db.faces()
-                .any(|info| { info.weight.0 == 400 && info.style == fontdb::Style::Normal }),
-            "the layered face parses"
-        );
-        Fonts {
-            db,
-            cache: Mutex::default(),
-        }
-    }
-
-    /// A face that paints a glyph in colours of its own draws it, and
-    /// those colours are what lands: layered `COLR` paints over the
-    /// words, in their palette's red and blue rather than the fill's
-    /// white - which is all the same face without those tables can
-    /// paint. And a colour face is the one borrowed first, whatever
-    /// weight the title asked for.
-    #[test]
-    fn a_colr_face_paints_its_layers_in_their_own_colours() {
-        let fonts = layered_fonts();
-        let mut title = style("A");
-        title.font_family = BUNDLED_FAMILY.to_owned();
-        title.font_weight = 400.0;
-        title.shadow = false;
-        // Big enough that each layer's pixels are counted past doubt.
-        title.font_size = 0.2;
-        let layered = render(&fonts, &title, 640, 360).expect("renders");
-        assert!(
-            coloured_pixels(&layered.png, is_red) > 20,
-            "the first layer's red"
-        );
-        assert!(
-            coloured_pixels(&layered.png, is_blue) > 20,
-            "the second layer's blue"
-        );
-
-        // The same face without those two tables paints only what the
-        // words' fill says: no red and no blue anywhere.
-        let mut plain_db = fontdb::Database::new();
-        plain_db.load_font_data(BUNDLED[0].to_vec());
-        let plain_fonts = Fonts {
-            db: plain_db,
-            cache: Mutex::default(),
-        };
-        let plain = render(&plain_fonts, &title, 640, 360).expect("renders");
-        assert_eq!(coloured_pixels(&plain.png, is_red), 0);
-        assert_eq!(coloured_pixels(&plain.png, is_blue), 0);
-
-        // And the faces say so: `draws` calls the layered one colour
-        // and the plain one an outline, and nearest takes the colour
-        // face before weight ever comes into it.
-        let bytes = layered_face();
-        let cut = ttf_parser::Face::parse(&bytes, 0).expect("parses");
-        assert_eq!(draws(&cut, 'A'), Some(Draw::Colour));
-        let bundled = ttf_parser::Face::parse(BUNDLED[0], 0).expect("parses");
-        assert_eq!(draws(&bundled, 'A'), Some(Draw::Outline));
-        assert_eq!(draws(&bundled, '漢'), None, "no glyph, no drawing");
-
-        let want = Want {
-            weight: 700,
-            italic: false,
-        };
-        let id = |weight: u16, slant: fontdb::Style| {
-            fonts
-                .db
-                .faces()
-                .find(|info| info.weight.0 == weight && info.style == slant)
-                .expect("the face")
-                .id
-        };
-        let bold = id(700, fontdb::Style::Normal);
-        let colour_face = id(400, fontdb::Style::Normal);
-        let mut covers = Covers::default();
-        covers.plain.push(bold);
-        covers.colour.push(colour_face);
-        assert_eq!(
-            fonts.nearest(Some(&covers), want),
-            Some(colour_face),
-            "colour before weight"
-        );
-        covers.colour.clear();
-        assert_eq!(
-            fonts.nearest(Some(&covers), want),
-            Some(bold),
-            "weight among the plain"
-        );
-        assert_eq!(fonts.nearest(None, want), None);
-    }
-
-    /// An emoji the style's face lacks is lent to a face that draws it
-    /// in colour, and painted in those colours rather than the words'
-    /// own. Skipped on a machine with no colour emoji face.
-    #[test]
-    fn an_emoji_is_painted_in_the_colours_of_the_face_that_draws_it() {
-        let fonts = Fonts::new();
-        let mut party = style("party 🎉 ❤️");
-        party.font_family = BUNDLED_FAMILY.to_owned();
-        party.shadow = false;
-        let casting = fonts.cast(&party).expect("casts");
-        let at = party.content.find('🎉').expect("the emoji");
-        let lent = casting
-            .faces
-            .get(casting.paragraphs[0][at])
-            .and_then(|(data, index)| ttf_parser::Face::parse((**data).as_ref(), *index).ok())
-            .is_some_and(|face| draws(&face, '🎉') == Some(Draw::Colour));
-        if !lent {
-            eprintln!("no colour face on this machine draws 🎉; skipped");
-            return;
-        }
-        let out = render(&fonts, &party, 640, 360).expect("renders");
-        let picture = coloured_pixels(&out.png, |r, g, b| {
-            r.max(g).max(b).saturating_sub(r.min(g).min(b)) > 60
-        });
-        assert!(
-            picture > 50,
-            "{picture} coloured pixels: the emoji came out in colour"
-        );
     }
 }

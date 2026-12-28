@@ -389,6 +389,7 @@ fn a_treatment_treats_the_stack_beneath_its_track_only() {
             track: 1,
             effects: vec![package("concat.invert", INVERT, "", &[], 1.0)],
             strength,
+            start: 0.0,
         }],
         ..plan(8, 8, vec![ground.clone(), blue.clone()])
     };
@@ -502,7 +503,7 @@ fn every_kind_of_layer_matches_the_cpu_reference() {
 /// the CPU's definition gives at each pixel's centre.
 #[test]
 fn a_feathered_circle_keeps_its_middle_and_fades_across_its_edge() {
-    use concat_core::mask::{MaskShape, ShapeMask};
+    use concat_core::mask::{MaskShape, MaskStack, ShapeMask, StackedMask};
     let Some(mut gpu) = gpu() else { return };
     let mut circle = layer(solid(100, 100, [255, 255, 255, 255]));
     let shape = ShapeMask {
@@ -512,7 +513,9 @@ fn a_feathered_circle_keeps_its_middle_and_fades_across_its_edge() {
         feather: 0.4,
         ..ShapeMask::default()
     };
-    circle.shape = Some(shape);
+    circle.masks = MaskStack {
+        masks: vec![StackedMask::adding(shape)],
+    };
     let drawn = working(&mut gpu, &plan(100, 100, vec![circle]));
     let at = |x: usize, y: usize| drawn[y * 100 + x][0];
     let expected = |x: usize, y: usize| {
@@ -549,7 +552,7 @@ fn a_feathered_circle_keeps_its_middle_and_fades_across_its_edge() {
 /// cutout's matte - the masks multiply.
 #[test]
 fn shape_masks_match_the_cpu_reference() {
-    use concat_core::mask::{MaskShape, ShapeMask};
+    use concat_core::mask::{MaskShape, MaskStack, ShapeMask, StackedMask};
     for shape in MaskShape::ALL {
         for invert in [false, true] {
             let mut masked = layer(gradient(64, 48));
@@ -568,17 +571,19 @@ fn shape_masks_match_the_cpu_reference() {
                 tx: 0.02,
                 ty: -0.01,
             };
-            masked.shape = Some(ShapeMask {
-                shape,
-                x: 0.05,
-                y: -0.04,
-                width: 0.7,
-                height: 0.5,
-                rotation: 20.0,
-                roundness: 0.5,
-                feather: 0.15,
-                invert,
-            });
+            masked.masks = MaskStack {
+                masks: vec![StackedMask::adding(ShapeMask {
+                    shape,
+                    x: 0.05,
+                    y: -0.04,
+                    width: 0.7,
+                    height: 0.5,
+                    rotation: 20.0,
+                    roundness: 0.5,
+                    feather: 0.15,
+                    invert,
+                })],
+            };
             let mut matte = Frame::transparent(16, 16);
             for y in 0..16u32 {
                 for x in 0..16u32 {
@@ -596,20 +601,103 @@ fn shape_masks_match_the_cpu_reference() {
     }
 }
 
+/// A stack - a ring cut from a circle, a band intersected with it, a
+/// half-strength subtraction and a grown edge - drawn by the mask pass
+/// matches the CPU's per-pixel definition, over a placed picture carrying
+/// a cutout's matte.
+#[test]
+fn a_mask_stack_matches_the_cpu_reference() {
+    use concat_core::mask::{MaskMode, MaskShape, MaskStack, ShapeMask, StackedMask};
+    let circle = |width: f64, feather: f64| ShapeMask {
+        width,
+        height: width,
+        feather,
+        ..ShapeMask::default()
+    };
+    let stacks = [
+        (
+            "ring",
+            vec![
+                StackedMask::adding(circle(0.8, 0.1)),
+                StackedMask {
+                    mode: MaskMode::Subtract,
+                    ..StackedMask::adding(circle(0.4, 0.05))
+                },
+            ],
+        ),
+        (
+            "band through a circle",
+            vec![
+                StackedMask::adding(circle(0.8, 0.0)),
+                StackedMask {
+                    mode: MaskMode::Intersect,
+                    ..StackedMask::adding(ShapeMask {
+                        shape: MaskShape::Mirror,
+                        rotation: 30.0,
+                        height: 0.3,
+                        feather: 0.2,
+                        ..ShapeMask::default()
+                    })
+                },
+            ],
+        ),
+        (
+            "half a hole, grown",
+            vec![
+                StackedMask {
+                    expand: 0.08,
+                    ..StackedMask::adding(circle(0.5, 0.2))
+                },
+                StackedMask {
+                    mode: MaskMode::Subtract,
+                    opacity: 0.5,
+                    ..StackedMask::adding(ShapeMask {
+                        x: 0.1,
+                        ..circle(0.3, 0.0)
+                    })
+                },
+            ],
+        ),
+    ];
+    for (name, masks) in stacks {
+        let mut masked = layer(gradient(64, 48));
+        masked.transform = Transform {
+            scale: 0.9,
+            rotation: 12.0,
+            ..Transform::default()
+        };
+        masked.masks = MaskStack { masks };
+        let mut matte = Frame::transparent(16, 16);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                matte.set_pixel(x, y, [255, 255, 255, if x < 3 { 0 } else { 255 }]);
+            }
+        }
+        masked.mask = Some(Arc::new(matte));
+        assert_parity(
+            name,
+            &plan(64, 48, vec![layer(solid(64, 48, [0, 60, 0, 255])), masked]),
+            0.98,
+        );
+    }
+}
+
 /// A masked picture never counts as covering the frame, and its canvas
 /// background is drawn whole behind it - the mask cuts the picture, not
 /// what stands behind it.
 #[test]
 fn a_masked_pictures_background_is_whole() {
-    use concat_core::mask::ShapeMask;
+    use concat_core::mask::{MaskStack, ShapeMask, StackedMask};
     let mut masked = layer(solid(64, 48, [200, 0, 0, 255]));
     assert!(masked.covers(64, 48, true));
-    masked.shape = Some(ShapeMask::default());
+    masked.masks = MaskStack {
+        masks: vec![StackedMask::adding(ShapeMask::default())],
+    };
     assert!(!masked.covers(64, 48, true));
     let behind = masked
         .backdrop(&Backdrop::Colour([0, 0, 255]), 64, 48, |_| None)
         .expect("a colour always draws");
-    assert!(behind.shape.is_none());
+    assert!(!behind.masks.cuts());
     let Some(mut gpu) = gpu() else { return };
     let frame = gpu.render(&plan(64, 48, vec![behind, masked]));
     let corner = frame.pixel(1, 1).expect("a pixel");
@@ -858,6 +946,132 @@ fn every_shader_package_builds_on_this_adapter() {
     );
 }
 
+/// The most one built-in effect may cost, as many times an invert's 4K frame
+/// on the same adapter, so the rule means the same on a GTX 980, an RTX and
+/// a runner: an effect over it on one card is over it on every card. Motion
+/// Blur at its widest, the dearest that ships, is about 14; Halation 2,
+/// whose cost took small cards' devices (#673), was 31.
+const EFFECT_COST: u32 = 20;
+
+/// Below this an effect is within its budget however many inverts it is:
+/// on a fast card an invert takes a fraction of a millisecond, and timing
+/// noise is not a cost.
+const EFFECT_FLOOR: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// What one built-in effect's 4K frame may never take, on any hardware
+/// adapter. Windows resets a GPU whose work does not yield within two
+/// seconds (TDR), and a frame stacks several effects on several layers.
+const EFFECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Which value of a knob a corner of the budget test sets it to.
+type Pick = fn(&concat_effects::Param) -> f64;
+
+/// Every built-in effect draws a 4K frame within [`EFFECT_COST`] inverts and
+/// [`EFFECT_BUDGET`], with
+/// its knobs all at their minimum, their default and their maximum. A
+/// sixteen-pixel trial says a shader builds and nothing of what it costs:
+/// Halation 2 passed it and took up to 1,800 fetches a pixel at 4K, enough
+/// on a small card for Windows to reset the GPU and take the preview with
+/// it (#673). What is timed is the device's work alone: each frame is drawn
+/// once to build its pipelines and upload its picture, which then stays in
+/// the pool, and timed the second time. Skipped on a software adapter,
+/// where every effect is slow and none of it is a driver's reset.
+#[test]
+fn every_shader_package_draws_a_4k_frame_within_its_budget() {
+    let Some(mut gpu) = gpu() else { return };
+    if gpu.on_software_adapter() {
+        eprintln!("a software adapter; the budget is a hardware one, skipped");
+        return;
+    }
+    const WIDTH: u32 = 3840;
+    const HEIGHT: u32 = 2160;
+    // One picture for every frame, so after the first drawing it is the
+    // pool's and no upload is timed.
+    let picture = layer(gradient(WIDTH, HEIGHT));
+    let frame_of = |pass: ShaderPass| {
+        let mut layer = picture.clone();
+        layer.effects = vec![pass];
+        plan(WIDTH, HEIGHT, vec![layer])
+    };
+    // The device's time for one drawing of `plan`, already drawn once; or
+    // why it did not draw.
+    let timed = |gpu: &mut WgpuCompositor, plan: &FramePlan| {
+        if gpu.render_texture(plan).is_none() || !gpu.finish() {
+            return Err("it did not draw".to_owned());
+        }
+        let began = std::time::Instant::now();
+        if gpu.render_texture(plan).is_none() || !gpu.finish() {
+            return Err(format!(
+                "the device did not finish it: {:?}",
+                gpu.post_mortem()
+            ));
+        }
+        Ok(began.elapsed())
+    };
+    let canary = frame_of(package("test.canary", INVERT, "", &[], 1.0));
+    let floor = timed(&mut gpu, &canary).expect("an invert draws");
+    eprintln!("an invert at {WIDTH}x{HEIGHT}: {floor:?}");
+    let limit = (floor * EFFECT_COST).max(EFFECT_FLOOR).min(EFFECT_BUDGET);
+    let catalogue = concat_effects::Catalogue::builtin();
+    let mut over = Vec::new();
+    let mut timings = Vec::new();
+    for package in catalogue.packages() {
+        let Some(shader) = package.shader() else {
+            continue;
+        };
+        let corners: [(&str, Pick); 3] = [
+            ("minimum", |param| param.min),
+            ("default", |param| param.default),
+            ("maximum", |param| param.max),
+        ];
+        for (at, pick) in corners {
+            let set: std::collections::BTreeMap<String, f64> = package
+                .manifest
+                .params
+                .iter()
+                .filter(|param| !param.kind.is_compound())
+                .map(|param| (param.key.clone(), pick(param)))
+                .collect();
+            let values = package.resolve(&set);
+            let pass = shader.pass(
+                &values,
+                &package.manifest.params,
+                1.0,
+                package.lut().cloned(),
+                None,
+            );
+            match timed(&mut gpu, &frame_of(pass)) {
+                Ok(took) => {
+                    timings.push((took, format!("{} at its {at}", package.id())));
+                    if took > limit {
+                        over.push(format!(
+                            "{} at its {at}: {took:?}, over {limit:?} ({EFFECT_COST} inverts,                              at most {EFFECT_BUDGET:?})",
+                            package.id()
+                        ));
+                    }
+                }
+                Err(error) => {
+                    over.push(format!("{} at its {at}: {error}", package.id()));
+                    let Some(fresh) = WgpuCompositor::new() else {
+                        panic!("no device opened after {}", package.id());
+                    };
+                    gpu = fresh;
+                }
+            }
+        }
+    }
+    timings.sort_by_key(|t| std::cmp::Reverse(t.0));
+    for (took, what) in timings.iter().take(15) {
+        eprintln!("{took:>12.1?}  {what}");
+    }
+    assert!(
+        over.is_empty(),
+        "over budget on {}:\n{}",
+        gpu.adapter_info().name,
+        over.join("\n")
+    );
+}
+
 /// A pass reads how long its own clip has been on screen through
 /// `frame.clip_time` - the gap between the frame's own time and where the
 /// clip begins on the timeline, not the timeline's absolute clock. A
@@ -877,6 +1091,32 @@ fn a_pass_reads_its_layers_clip_relative_time() {
         &out.pixels()[..3],
         &[0, 255, 0],
         "clip_time should read 3.0"
+    );
+}
+
+/// An effect layer is a clip too: what it runs reads `clip_time` from the
+/// layer's own start, so a one-shot effect dropped on a beat fires there.
+/// A layer from 2s, at 5s, has run for three.
+#[test]
+fn an_effect_layer_times_its_effects_from_its_own_start() {
+    let Some(mut gpu) = gpu() else { return };
+    let body = "fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0, select(0.0, 1.0, abs(frame.clip_time - 3.0) < 0.001), select(1.0, 0.0, abs(frame.clip_time - 3.0) < 0.001), 1.0); }";
+    let ground = layer(solid(4, 4, [0, 0, 0, 255]));
+    let mut p = FramePlan {
+        treatments: vec![PlannedTreatment {
+            track: 1,
+            effects: vec![package("test.layertime", body, "", &[], 1.0)],
+            strength: 1.0,
+            start: 2.0,
+        }],
+        ..plan(4, 4, vec![ground])
+    };
+    p.time = concat_core::time::Rational::approximate(5.0).expect("a rational");
+    let out = gpu.render(&p);
+    assert_eq!(
+        &out.pixels()[..3],
+        &[0, 255, 0],
+        "the layer's clip_time should read 3.0"
     );
 }
 
@@ -1135,11 +1375,55 @@ fn a_frame_drawn_before_is_not_uploaded_again() {
 /// budget says so.
 #[test]
 fn the_pool_budget_follows_what_the_textures_cost() {
-    let discrete = pool_budget_for(wgpu::DeviceType::DiscreteGpu);
-    let integrated = pool_budget_for(wgpu::DeviceType::IntegratedGpu);
-    let software = pool_budget_for(wgpu::DeviceType::Cpu);
-    assert_eq!(discrete, 512 * 1024 * 1024);
+    const MB: u64 = 1024 * 1024;
+    let discrete = pool_budget_for(wgpu::DeviceType::DiscreteGpu, None);
+    let integrated = pool_budget_for(wgpu::DeviceType::IntegratedGpu, None);
+    let software = pool_budget_for(wgpu::DeviceType::Cpu, None);
+    assert_eq!(discrete, 512 * MB);
     assert!(discrete > integrated && integrated > software);
+    // A card of its own gives the pool a fifth of its budget, 512 MB at
+    // most: #873's 2 GB card (1.63 GB budget) a third of what it had, an
+    // 8 GB card the same 512 MB, and a tiny one no less than the floor.
+    let small = pool_budget_for(wgpu::DeviceType::DiscreteGpu, Some(1669 * MB));
+    assert_eq!(small, 1669 * MB / 5);
+    let large = pool_budget_for(wgpu::DeviceType::DiscreteGpu, Some(7400 * MB));
+    assert_eq!(large, 512 * MB);
+    let tiny = pool_budget_for(wgpu::DeviceType::DiscreteGpu, Some(100 * MB));
+    assert_eq!(tiny, POOL_FLOOR);
+    // Integrated graphics too, 256 MB at most: #1104's Intel chip in a
+    // 4 GB machine, and one in a machine with memory to spare.
+    let shared = pool_budget_for(wgpu::DeviceType::IntegratedGpu, Some(609 * MB));
+    assert_eq!(shared, 609 * MB / 5);
+    let roomy = pool_budget_for(wgpu::DeviceType::IntegratedGpu, Some(8000 * MB));
+    assert_eq!(roomy, integrated);
+}
+
+/// A device of the process that runs out of memory halves the layer pool
+/// at the next composite, and the pool lets go of what is over it.
+#[test]
+fn running_out_of_memory_halves_the_pool() {
+    let Some(mut gpu) = gpu() else { return };
+    let before = gpu.pool_budget();
+    crate::memory::ran_out(
+        &std::sync::atomic::AtomicBool::new(true),
+        "a test's device",
+        || unreachable!("said already"),
+    );
+    let plan = FramePlan {
+        time: concat_core::time::Rational::new(0, 1),
+        width: 4,
+        height: 4,
+        canvas: [0, 0, 0, 255],
+        layers: vec![PlannedLayer::picture(
+            detached_clip(),
+            Arc::new(solid(4, 4, [1, 2, 3, 255])),
+        )],
+        treatments: Vec::new(),
+        output: concat_core::frame::Signal::Sdr,
+    };
+    gpu.render_texture(&plan).expect("draws");
+    assert!(gpu.pool_budget() <= (before / 2).max(POOL_FLOOR));
+    assert!(gpu.pool_bytes <= gpu.pool_budget());
 }
 
 #[test]
@@ -1452,6 +1736,54 @@ fn an_hdr_timeline_is_delivered_as_its_signal() {
     }
     let sdr = gpu.render(&plan(4, 4, vec![layer(solid(4, 4, [255, 255, 255, 255]))]));
     assert_eq!(sdr.depth(), Depth::Eight, "an SDR timeline stays SDR");
+}
+
+/// A ten-bit SDR export is fed sixteen bits a channel, SDR as it is: a
+/// level between two of eight bits' steps comes back between them, where
+/// an eight-bit frame would round it onto one - the banding a ten-bit file
+/// is asked for to be rid of. Eight-bit footage comes back as it went in,
+/// white is the top of the range, and the frames say SDR.
+#[test]
+fn a_ten_bit_sdr_export_is_delivered_in_sixteen_bits() {
+    use concat_core::frame::{Depth, Signal};
+    let Some(mut gpu) = gpu() else { return };
+    gpu.deliver_deep_sdr(true);
+    let level = |frame: &Frame| {
+        assert_eq!(frame.depth(), Depth::Sixteen);
+        assert_eq!(frame.signal(), Signal::Sdr);
+        let at = (4 + 1) * 8;
+        let channel = |offset: usize| {
+            f64::from(u16::from_le_bytes([
+                frame.pixels()[at + offset],
+                frame.pixels()[at + offset + 1],
+            ])) / 65_535.0
+        };
+        assert_eq!(channel(6), 1.0, "opaque");
+        [channel(0), channel(2), channel(4)]
+    };
+    // Half an eight-bit step past 100 of 255: no eight-bit level.
+    let between = (100.5 / 255.0) as f32;
+    let got = level(&gpu.render(&plan(4, 4, vec![layer(deep(4, 4, between, Signal::Sdr))])));
+    assert!(
+        got.iter()
+            .all(|channel| (channel - f64::from(between)).abs() < 0.0005),
+        "a level between eight bits' steps came back {got:?}, not {between}"
+    );
+    let grey = level(&gpu.render(&plan(4, 4, vec![layer(solid(4, 4, [100, 100, 100, 255]))])));
+    assert!(
+        grey.iter()
+            .all(|channel| (channel - 100.0 / 255.0).abs() < 0.0005),
+        "eight-bit grey came back {grey:?}"
+    );
+    let white = level(&gpu.render(&plan(4, 4, vec![layer(solid(4, 4, [255, 255, 255, 255]))])));
+    assert_eq!(white, [1.0, 1.0, 1.0], "white is the top of the range");
+    gpu.deliver_deep_sdr(false);
+    let eight = gpu.render(&plan(4, 4, vec![layer(solid(4, 4, [255, 255, 255, 255]))]));
+    assert_eq!(
+        eight.depth(),
+        Depth::Eight,
+        "an eight-bit export stays eight bits"
+    );
 }
 
 /// A pass of a format 2 package - the scene-linear contract - with `body`
@@ -2224,6 +2556,128 @@ fn no_wait_on_the_device_is_unbounded() {
     assert!(DEVICE_WAIT <= std::time::Duration::from_secs(60));
 }
 
+/// A wait that runs out of its time while another thread takes up the last
+/// of the device's work comes back as a wait that ran out. As published,
+/// wgpu 30 ended the process there: it read how far the device had got, the
+/// other thread emptied the queue, and it took the two for a contradiction.
+/// Every wait here is made in short looks (see `wait_for`), and the monitor,
+/// the cards and an export share a device, so that was one slow frame from
+/// happening at any time (patches/wgpu-core).
+#[test]
+fn a_wait_that_runs_out_beside_another_thread_does_not_end_the_process() {
+    let Some(gpu) = gpu() else { return };
+    let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Each both waits too short a time and takes up what is done.
+    let others: Vec<_> = (0..4)
+        .map(|_| {
+            let (device, done) = (device.clone(), std::sync::Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::ZERO),
+                    });
+                }
+            })
+        })
+        .collect();
+    let buffer = || {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 1 << 12,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let (from, to) = (buffer(), buffer());
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(3) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&from, 0, &to, 0, 1 << 12);
+        let submission = queue.submit([encoder.finish()]);
+        while let Err(error) = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission.clone()),
+            timeout: Some(std::time::Duration::ZERO),
+        }) {
+            assert!(matches!(error, wgpu::PollError::Timeout), "{error}");
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    for other in others {
+        other.join().expect("polled to the end");
+    }
+}
+
+/// Every wait on the device is made in short looks, by `wait_for`: one
+/// long wait holds the device's lock, which presenting the window's frame
+/// needs, and a card frame that never finished froze the window with it
+/// for thirty seconds at a time (#994).
+#[test]
+fn no_wait_holds_the_device_for_long() {
+    let source = include_str!("../gpu.rs");
+    assert_eq!(
+        source.matches(concat!("PollType::", "Wait {")).count(),
+        1,
+        "the one wait is wait_for's"
+    );
+    assert!(WAIT_SLICE <= std::time::Duration::from_millis(10));
+    assert!(OVERDUE < DEVICE_WAIT);
+}
+
+/// A frame one compositor never finished gives the device up for every
+/// compositor on it: the cards' and an export's are siblings of the
+/// monitor's, and each went on waiting thirty seconds a frame on a card
+/// that had stopped (#994).
+#[test]
+fn a_frame_that_never_finished_gives_up_the_device_for_its_siblings() {
+    let Some(first) = gpu() else { return };
+    let mut second = first.sibling();
+    assert!(!second.hung());
+    first.mark_hung();
+    assert!(first.hung() && second.hung());
+    let plan = plan(16, 16, vec![layer(solid(16, 16, [255, 0, 0, 255]))]);
+    let frame = second.render(&plan);
+    assert!(second.lost(), "the sibling says it is lost");
+    assert_eq!(frame.pixel(8, 8), Some([0, 0, 0, 255]));
+}
+
+/// Compositors that share a device draw at once, each on its own thread,
+/// as an export, the monitor and the effect cards do. A frame's pixels are
+/// handed back by whichever thread polls the device next, so one thread
+/// could find its own not yet there, and took that for a dead device: the
+/// corpus, run as one process, lost its device to it about one run in
+/// four. None is lost, and every frame is the one drawn.
+#[test]
+fn compositors_sharing_a_device_draw_at_once_and_none_is_lost() {
+    let Some(first) = gpu() else { return };
+    let workers: Vec<_> = (0..6u8)
+        .map(|worker| {
+            let mut gpu = first.sibling();
+            std::thread::spawn(move || {
+                let colour = [40 * worker + 15, 255 - 40 * worker, 90, 255];
+                let plan = plan(64, 36, vec![layer(solid(64, 36, colour))]);
+                for frame in 0..300 {
+                    let drawn = gpu.render(&plan);
+                    assert!(
+                        !gpu.lost(),
+                        "worker {worker} lost the device at frame {frame}"
+                    );
+                    assert_eq!(
+                        drawn.pixel(32, 18),
+                        Some(colour),
+                        "worker {worker}, frame {frame}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("a worker drew every frame");
+    }
+    assert!(!first.lost());
+}
+
 /// A frame the device refuses part of - here a layer wider than any
 /// texture it can make - is a failed frame, not a wrong one handed on:
 /// the compositor says it is lost, and the export draws the frame again
@@ -2513,100 +2967,340 @@ fn the_budget_override_reads_off_and_a_percent_and_refuses_the_rest() {
     assert!(super::parse_budget("lots").is_none());
 }
 
-/// Chroma Key, the one package of more than two passes, leaves Windows
-/// CI's WARP device lost after it (#673), and taking out its finder's
-/// `continue` did not change that. This trial names the part that does
-/// it: the package with each stage's function stubbed out, with every one
-/// stubbed but one, and with all of them stubbed - the last a trial of the
-/// seven-picture plumbing alone. Each runs on a fresh device. Diagnostic:
-/// it goes once the cause is fixed.
+/// Chroma Key, drawn: a green screen goes and the red subject on it stays,
+/// and a picture with no screen in it is left whole - the matte's two
+/// answers, both worked out in every pixel since #673. Run on any adapter,
+/// WARP included, small enough for FXC and the CPU.
 #[test]
-fn chroma_key_bisected_on_this_adapter() {
-    const MANIFEST: &str =
-        include_str!("../../../concat-effects/packages/concat.chroma-key/effect.toml");
-    const BODY: &str =
-        include_str!("../../../concat-effects/packages/concat.chroma-key/effect.wgsl");
-    const STAGES: [&str; 8] = [
-        "cells",
-        "backing",
-        "plate",
-        "matte",
-        "grow_across",
-        "grow_down",
-        "soften_across",
-        "effect",
-    ];
-    // `name`'s function renamed out of the way and a constant in its place;
-    // `effect` passes the layer through.
-    let stub = |body: &str, name: &str| {
-        let head = format!("fn {name}(uv: vec2<f32>) -> vec4<f32> {{");
-        assert!(body.contains(&head), "{name} is in the shader");
-        // A stub still reads every picture drawn before it, at no weight:
-        // the compiler refuses a pass whose picture no later pass reads.
-        let earlier: String = STAGES
-            .iter()
-            .take_while(|stage| **stage != name)
-            .map(|stage| format!(" + 0.0 * {stage}_at(uv)"))
-            .collect();
-        let value = if name == "effect" {
-            format!("sample(uv){earlier}")
-        } else {
-            format!("vec4<f32>(0.5){earlier}")
-        };
-        body.replace(
-            &head,
-            &format!(
-                "fn {name}(uv: vec2<f32>) -> vec4<f32> {{ return {value}; }}\nfn {name}_whole(uv: vec2<f32>) -> vec4<f32> {{"
-            ),
-        )
-    };
-    let mut variants: Vec<(String, String)> = vec![("whole".to_owned(), BODY.to_owned())];
-    for name in STAGES {
-        variants.push((format!("without {name}"), stub(BODY, name)));
-        let only = STAGES
-            .iter()
-            .filter(|other| **other != name)
-            .fold(BODY.to_owned(), |body, other| stub(&body, other));
-        variants.push((format!("only {name}"), only));
-    }
-    variants.push((
-        "all stubbed".to_owned(),
-        STAGES
-            .iter()
-            .fold(BODY.to_owned(), |body, name| stub(&body, name)),
-    ));
-
-    let canary = package("test.canary", INVERT, "", &[], 1.0);
-    let mut verdicts = Vec::new();
-    let mut deaths = 0;
-    for (index, (label, body)) in variants.iter().enumerate() {
-        let manifest = MANIFEST.replace(
-            "id = \"concat.chroma-key\"",
-            &format!("id = \"test.chroma-key-{index}\""),
-        );
-        let package = concat_effects::Package::from_sources(&manifest, None, Some(body))
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let shader = package.shader().expect("a shader");
-        let values = package.resolve(&Default::default());
-        let pass = shader.pass(&values, &package.manifest.params, 1.0, None, None);
-        let Some(mut gpu) = WgpuCompositor::new() else {
-            eprintln!("no usable GPU adapter; skipping");
-            return;
-        };
-        let drawn = gpu.trial(&pass, std::time::Duration::from_secs(60));
-        let after = gpu.trial(&canary, std::time::Duration::from_secs(60));
-        if after.is_err() {
-            deaths += 1;
+fn chroma_key_takes_the_screen_and_leaves_the_rest() {
+    let Some(mut gpu) = gpu() else { return };
+    let catalogue = concat_effects::Catalogue::builtin();
+    let key = catalogue
+        .packages()
+        .find(|package| package.id() == "concat.chroma-key")
+        .expect("Chroma Key is built in");
+    let pass = key.shader().expect("a shader").pass(
+        &key.resolve(&Default::default()),
+        &key.manifest.params,
+        1.0,
+        None,
+        None,
+    );
+    let (width, height) = (96, 96);
+    let mut screen = solid(width, height, [20, 200, 30, 255]);
+    for y in 32..64 {
+        for x in 32..64 {
+            screen.set_pixel(x, y, [220, 40, 40, 255]);
         }
-        verdicts.push(format!(
-            "{label}: {} / {}",
-            drawn.map_or_else(|e| format!("refused ({e})"), |()| "drew".to_owned()),
-            after.map_or_else(
-                |e| format!("DEVICE LOST ({e})"),
-                |()| "device fine".to_owned()
-            ),
-        ));
     }
-    eprintln!("chroma key, bisected:\n{}", verdicts.join("\n"));
-    assert_eq!(deaths, 0, "chroma key, bisected:\n{}", verdicts.join("\n"));
+    let mut keyed = layer(screen);
+    keyed.effects = vec![pass.clone()];
+    let frame = gpu.render(&plan(width, height, vec![keyed]));
+    let corner = frame.pixel(6, 6).expect("a pixel");
+    assert!(
+        corner[..3].iter().all(|&c| c < 24),
+        "the screen goes, to the black behind it: {corner:?}"
+    );
+    let middle = frame.pixel(48, 48).expect("a pixel");
+    assert!(
+        middle[0] > 190 && middle[1] < 70 && middle[2] < 70,
+        "the subject stays: {middle:?}"
+    );
+
+    let mut grey = layer(solid(width, height, [128, 128, 128, 255]));
+    grey.effects = vec![pass];
+    let frame = gpu.render(&plan(width, height, vec![grey]));
+    for (x, y) in [(6, 6), (48, 48), (90, 90)] {
+        let pixel = frame.pixel(x, y).expect("a pixel");
+        assert!(
+            pixel[..3].iter().all(|&c| c.abs_diff(128) <= 3),
+            "no screen, nothing keyed at ({x}, {y}): {pixel:?}"
+        );
+    }
+}
+
+/// A device that is lost says why, once, and what it was drawing: the
+/// adapter, what wgpu said, and the frame's layers and effects by kind -
+/// never a file's name. "Unknown" was all a loss ever said (#709).
+#[test]
+fn a_lost_device_says_why_and_what_it_was_drawing() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut video = layer(gradient(64, 36));
+    video.media = std::path::PathBuf::from("holiday-with-grandma.mp4");
+    let mut caption = layer(solid(64, 12, [255, 255, 255, 255]));
+    caption.transform.offset_y = 0.3;
+    caption.effects = vec![package("test.invert", INVERT, "", &[], 1.0)];
+    let plan = plan(32, 18, vec![video, caption.clone(), caption]);
+    assert!(gpu.post_mortem().is_none(), "nothing to say while it draws");
+    gpu.render(&plan);
+    assert!(!gpu.lost());
+
+    gpu.lose_device();
+    let frame = gpu.render(&plan);
+    assert!(gpu.lost(), "the lost device is reported");
+    assert_eq!(frame.pixel(16, 9), Some([0, 0, 0, 255]));
+    let said = gpu.post_mortem().expect("the loss is said").to_owned();
+    let name = gpu.adapter_info().name;
+    assert!(said.contains(&name), "{said}");
+    assert!(said.contains("destroyed by a test"), "{said}");
+    assert!(
+        said.contains("a 32x18 frame of 3 layers: 64x36, 64x12 placed +test.invert x2"),
+        "{said}"
+    );
+    assert!(!said.contains("grandma"), "no file names: {said}");
+    gpu.render(&plan);
+    assert_eq!(gpu.post_mortem(), Some(said.as_str()), "said once");
+}
+
+/// Direct3D 12's reasons for removing a device are named as Microsoft
+/// writes them, so a report can be searched for.
+#[test]
+fn a_removed_reason_is_named() {
+    assert!(removal_name(0x887A_0006).is_some_and(|name| name.contains("DEVICE_HUNG")));
+    assert!(removal_name(0x887A_0007).is_some_and(|name| name.contains("DEVICE_RESET")));
+    assert_eq!(removal_name(0), None);
+}
+
+/// The frame #709 lost its device on, a second into playback on Windows
+/// 10's software renderer: one H.264 clip of 1280x720 and six captions, no
+/// effects, drawn at the monitor's half size for three hundred frames -
+/// twelve seconds at 25 fps, each with a new picture of the clip and the
+/// captions' pictures held, as playback has them. The device must live and
+/// the frames must not be black. Meant for Windows CI, whose WARP is the
+/// software renderer the reports run on; it runs on any software adapter
+/// and is skipped where there is none.
+#[test]
+fn the_709_frame_survives_hundreds_of_frames_on_the_software_adapter() {
+    let Some(mut gpu) = WgpuCompositor::software() else {
+        eprintln!("no software adapter here; skipped");
+        return;
+    };
+    let captions: Vec<PlannedLayer> = (0..6)
+        .map(|index| {
+            let mut words = Frame::transparent(1280, 720);
+            for y in 560..620 {
+                for x in 200 + index * 20..1080 - index * 20 {
+                    words.set_pixel(x, y, [255, 255, 255, 255]);
+                }
+            }
+            let mut caption = layer(words);
+            caption.track = 1 + index as usize;
+            caption.opacity = if index % 2 == 0 { 1.0 } else { 0.5 };
+            caption.transitions = vec![Transition::FadeTo {
+                colour: [0.0; 3],
+                amount: 0.1 * index as f32,
+            }];
+            caption
+        })
+        .collect();
+    for index in 0..300u32 {
+        let mut clip = gradient(1280, 720);
+        // A new picture each frame, as a playing clip is.
+        clip.set_pixel(index % 1280, 0, [index as u8, 0, 0, 255]);
+        let mut frame_plan = plan(640, 360, vec![layer(clip)]);
+        frame_plan.layers.extend(captions.iter().cloned());
+        frame_plan.time = concat_core::time::Rational::new(i64::from(index), 25);
+        let frame = gpu.render(&frame_plan);
+        assert!(
+            !gpu.lost(),
+            "#709 reproduced: the software adapter lost its device at frame {index}: {:?}",
+            gpu.post_mortem()
+        );
+        let lit = frame
+            .pixels()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3].iter().any(|&c| c > 16))
+            .count();
+        assert!(
+            lit > 640 * 360 / 2,
+            "frame {index} is black: {lit} pixels lit"
+        );
+    }
+}
+
+/// Frames of a clip at `width` x `height`, as the export (full size) and
+/// the monitor (half size) each draw them while an export runs.
+fn draw_frames(gpu: &mut WgpuCompositor, width: u32, height: u32, frames: u32, who: &str) {
+    for index in 0..frames {
+        let mut clip = gradient(1920, 1080);
+        clip.set_pixel(index % 1920, 0, [index as u8, 0, 0, 255]);
+        let mut frame_plan = plan(width, height, vec![layer(clip)]);
+        frame_plan.time = concat_core::time::Rational::new(i64::from(index), 24);
+        gpu.render(&frame_plan);
+        assert!(
+            !gpu.lost(),
+            "{who} lost its device at frame {index} on {}: {:?}",
+            gpu.adapter_info().name,
+            gpu.post_mortem()
+        );
+    }
+}
+
+/// The export and the monitor each open a device on the software adapter
+/// and draw at the same time, as the app does while an export runs. On
+/// Windows both devices are one Direct3D 12 device underneath (it keeps one
+/// per adapter in a process), and the export smoke run lost it at frame 0
+/// (#824). Each test runs in a process of its own, so nothing else ever
+/// had two devices open there.
+#[test]
+fn two_compositors_draw_at_once_on_the_software_adapter() {
+    let (Some(mut export), Some(mut monitor)) =
+        (WgpuCompositor::software(), WgpuCompositor::software())
+    else {
+        eprintln!("no software adapter here; skipped");
+        return;
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| draw_frames(&mut export, 1920, 1080, 48, "the export"));
+        scope.spawn(|| draw_frames(&mut monitor, 960, 540, 48, "the monitor"));
+    });
+}
+
+/// A device opened beside a drawing one and dropped at once, as the cards
+/// do when they find only a software adapter, leaves the drawing one able
+/// to draw (#824).
+#[test]
+fn a_device_opened_and_dropped_beside_another_leaves_it_drawing() {
+    let Some(mut export) = WgpuCompositor::software() else {
+        eprintln!("no software adapter here; skipped");
+        return;
+    };
+    draw_frames(&mut export, 1920, 1080, 1, "the export");
+    drop(WgpuCompositor::software().expect("a second device on the same adapter"));
+    draw_frames(&mut export, 1920, 1080, 48, "the export");
+}
+
+/// A picture smaller than the frame, drawn up to it on the software
+/// adapter: the monitor's 960x540 of a 32x32 picture, as the app drew when
+/// its device on WARP was lost at the first frame, every device it opened
+/// (#824). Every software-adapter test before this drew a picture the
+/// frame's size or larger.
+#[test]
+fn a_small_picture_drawn_up_survives_on_the_software_adapter() {
+    let Some(mut gpu) = WgpuCompositor::software() else {
+        eprintln!("no software adapter here; skipped");
+        return;
+    };
+    for index in 0..24u32 {
+        let mut frame_plan = plan(960, 540, vec![layer(gradient(32, 32))]);
+        frame_plan.time = concat_core::time::Rational::new(i64::from(index), 24);
+        let frame = gpu.render(&frame_plan);
+        assert!(
+            !gpu.lost(),
+            "a 32x32 picture drawn up to 960x540 lost the device at frame {index}: {:?}",
+            gpu.post_mortem()
+        );
+        assert!(frame.pixel(480, 270).is_some_and(|p| p[3] == 255));
+    }
+}
+
+/// The export's frames on the software adapter: a square clip drawn up
+/// into a 1920x1080 frame and handed back as the encoder takes it, YUV
+/// planes in each chroma layout. The export smoke run lost its device at
+/// frame 0 on every device it opened, so (#824).
+#[test]
+fn an_exports_planar_frames_survive_on_the_software_adapter() {
+    use concat_core::frame::{Chroma, YuvLayout};
+    let Some(mut gpu) = WgpuCompositor::software() else {
+        eprintln!("no software adapter here; skipped");
+        return;
+    };
+    for chroma in [Chroma::Nv12, Chroma::I420] {
+        gpu.planar(Some(YuvLayout {
+            chroma,
+            full_range: false,
+        }));
+        for index in 0..12u32 {
+            let mut frame_plan = plan(1920, 1080, vec![layer(gradient(1080, 1080))]);
+            frame_plan.time = concat_core::time::Rational::new(i64::from(index), 24);
+            assert!(
+                gpu.submit(&frame_plan),
+                "a GPU compositor takes frames in flight"
+            );
+            let drawn = gpu.collect();
+            assert!(
+                !gpu.lost(),
+                "{chroma:?} frame {index} lost the device: {:?}",
+                gpu.post_mortem()
+            );
+            assert!(
+                matches!(drawn, Some(crate::Drawn::Yuv(_))),
+                "{chroma:?} frame {index} came back as planes"
+            );
+        }
+    }
+}
+
+/// `CONCAT_GPU_BUDGET` still reads as it did: off lifts both gates, a
+/// percentage moves the creation gate there and the loss gate four points
+/// above, and anything else is no choice at all.
+#[test]
+fn the_person_s_budget_reads_as_it_did() {
+    for off in ["off", "None", "0"] {
+        let budget = parse_budget(off).expect("a choice");
+        assert_eq!(budget.for_resource_creation, None, "{off}");
+        assert_eq!(budget.for_device_loss, None, "{off}");
+    }
+    let ninety = parse_budget(" 90% ").expect("a choice");
+    assert_eq!(ninety.for_resource_creation, Some(90));
+    assert_eq!(ninety.for_device_loss, Some(94));
+    let high = parse_budget("98").expect("a choice");
+    assert_eq!(high.for_device_loss, Some(99));
+    for nothing in ["lots", "100", "-5", ""] {
+        assert!(parse_budget(nothing).is_none(), "{nothing}");
+    }
+}
+
+/// The adapter's memory reads on whatever this machine draws with: a
+/// device here says at least one heap with a figure in it, or none where
+/// its API reports none; never a panic.
+#[test]
+fn the_memory_of_a_real_device_reads() {
+    let Some(gpu) = gpu() else { return };
+    let memory = crate::memory::Memory::of_device(&gpu.device);
+    let lines = memory.lines("in a test");
+    eprintln!("{}", lines.join("\n"));
+    assert!(!lines.is_empty());
+    if matches!(
+        memory.backend,
+        wgpu::Backend::Metal | wgpu::Backend::Dx12 | wgpu::Backend::Vulkan
+    ) {
+        assert!(!memory.heaps.is_empty(), "{lines:?}");
+        assert!(
+            memory
+                .heaps
+                .iter()
+                .any(|heap| heap.size.is_some() || heap.budget.is_some()),
+            "{lines:?}"
+        );
+    }
+}
+
+/// #875: on Windows the compositor asks DX12 alone, its GPU and then WARP,
+/// and below them the CPU draws. A rung of every API wgpu was built with
+/// added OpenGL, and an MCP preview whose DX12 rungs failed stepped onto
+/// NVIDIA's GL driver and died in it with the whole process.
+#[cfg(windows)]
+#[test]
+fn windows_rungs_ask_dx12_alone() {
+    for software_only in [false, true] {
+        let rungs = WgpuCompositor::rungs_for(software_only);
+        assert!(!rungs.is_empty());
+        for rung in &rungs {
+            assert_eq!(rung.backends, wgpu::Backends::DX12, "{rungs:?}");
+        }
+    }
+    assert_eq!(
+        WgpuCompositor::rungs_for(false),
+        [
+            Rung {
+                backends: wgpu::Backends::DX12,
+                software: false
+            },
+            Rung {
+                backends: wgpu::Backends::DX12,
+                software: true
+            },
+        ]
+    );
 }

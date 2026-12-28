@@ -14,7 +14,7 @@
 //! This is the one place the per-frame arithmetic lives; the plan asks the
 //! clip, and the clip asks here.
 
-use crate::mask::ShapeMask;
+use crate::mask::{ShapeMask, StackedMask};
 use crate::timeline::Transform;
 
 /// How a key is approached from the one before it: a CSS timing function,
@@ -146,13 +146,22 @@ pub struct Track {
 
 impl Track {
     /// A track through these keys, sorted.
+    ///
+    /// A key may lie outside the clip: each half of a split clip keeps
+    /// every key of the whole, so the second half holds those before its
+    /// start. The ride between them is what the clip plays, so the track
+    /// is that stretch of it, the value at each end where the clip is cut
+    /// (#988). Pressing them onto the ends instead stacked every earlier
+    /// key on the first frame, which showed the oldest: a cut on a ride up
+    /// to 227% drew its first frame at 100%.
     pub fn new(mut keys: Vec<Key>) -> Track {
         keys.retain(|key| key.at.is_finite() && key.value.is_finite());
-        for key in &mut keys {
-            key.at = key.at.clamp(0.0, 1.0);
-        }
         keys.sort_by(|a, b| a.at.total_cmp(&b.at));
-        Track { keys }
+        let whole = Track { keys };
+        if whole.keys.iter().all(|key| (0.0..=1.0).contains(&key.at)) {
+            return whole;
+        }
+        whole.slice(0.0, 1.0)
     }
 
     /// The keys, sorted.
@@ -227,6 +236,68 @@ impl Track {
     }
 }
 
+impl Track {
+    /// The part of the ride from `from` to `to`, fractions of the clip, as
+    /// a ride over a clip that is just that part: what it plays when the
+    /// clip is cut into pieces in time, each played on its own. Eased
+    /// stretches are walked in straight steps first (see
+    /// [`Track::resample`]), so a cut through one bends as the whole did.
+    /// No keys, none; a part of no length, the value there.
+    pub fn slice(&self, from: f64, to: f64) -> Track {
+        if self.keys.is_empty() {
+            return Track::default();
+        }
+        let walked = self.resample(8);
+        let span = to - from;
+        if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return Track::new(vec![Key {
+                at: 0.0,
+                value: walked.value_at(from, 0.0),
+                ease: Ease::LINEAR,
+            }]);
+        }
+        let mut keys = vec![Key {
+            at: 0.0,
+            value: walked.value_at(from, 0.0),
+            ease: Ease::LINEAR,
+        }];
+        keys.extend(
+            walked
+                .keys
+                .iter()
+                .filter(|key| key.at > from && key.at < to)
+                .map(|key| Key {
+                    at: (key.at - from) / span,
+                    ..*key
+                }),
+        );
+        keys.push(Key {
+            at: 1.0,
+            value: walked.value_at(to, 0.0),
+            ease: Ease::LINEAR,
+        });
+        Track::new(keys)
+    }
+}
+
+impl MaskTracks {
+    /// Every number's ride from `from` to `to`; see [`Track::slice`].
+    pub fn slice(&self, from: f64, to: f64) -> MaskTracks {
+        MaskTracks {
+            x: self.x.slice(from, to),
+            y: self.y.slice(from, to),
+            width: self.width.slice(from, to),
+            height: self.height.slice(from, to),
+            rotation: self.rotation.slice(from, to),
+            roundness: self.roundness.slice(from, to),
+            feather: self.feather.slice(from, to),
+            scale: self.scale.slice(from, to),
+            opacity: self.opacity.slice(from, to),
+            expand: self.expand.slice(from, to),
+        }
+    }
+}
+
 /// Every animatable property's keys.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Animation {
@@ -238,6 +309,11 @@ pub struct Animation {
     pub offset_y: Track,
     /// Added to the clip's rotation, in degrees.
     pub rotation: Track,
+    /// A factor on the clip's pull across, `Transform::stretch_x`; 1 is as
+    /// placed. A factor like the scale's, because both are sizes.
+    pub stretch_x: Track,
+    /// The same for the pull down, `Transform::stretch_y`.
+    pub stretch_y: Track,
     /// A factor on the clip's opacity; 1 is as set.
     pub opacity: Track,
     /// A factor on the clip's gain; 1 is as mixed. Sound rather than
@@ -245,11 +321,6 @@ pub struct Animation {
     /// clip - so it is a track here and not a second mechanism somewhere
     /// else. Nothing in the compositor reads it; the mixer does.
     pub volume: Track,
-    /// The mask's numbers, when they ride. Unlike the placement's these
-    /// are absolute - a key is the value itself, not a factor or an
-    /// addition - since a mask is the clip's own and has no preset to be
-    /// relative for.
-    pub mask: MaskTracks,
 }
 
 /// The keys of a mask's numbers; see [`ShapeMask`] for what each is.
@@ -269,6 +340,12 @@ pub struct MaskTracks {
     pub roundness: Track,
     /// The edge's softness.
     pub feather: Track,
+    /// A factor on the box, both ways.
+    pub scale: Track,
+    /// How much the mask counts.
+    pub opacity: Track,
+    /// How far its edge is moved out.
+    pub expand: Track,
 }
 
 impl MaskTracks {
@@ -281,6 +358,9 @@ impl MaskTracks {
             && self.rotation.is_empty()
             && self.roundness.is_empty()
             && self.feather.is_empty()
+            && self.scale.is_empty()
+            && self.opacity.is_empty()
+            && self.expand.is_empty()
     }
 
     /// `base` at `x`, a fraction of the clip: each keyed number its ride's
@@ -299,6 +379,56 @@ impl MaskTracks {
     }
 }
 
+/// One of a clip's masks as the engine plays it: how it stands, its box's
+/// scale, and the keys its numbers ride. Unlike the placement's, its keys
+/// are absolute - a key is the value itself, not a factor or an addition
+/// - since a mask has no preset to be relative to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RidingMask {
+    /// The mask as it stands, its box at a scale of one.
+    pub base: StackedMask,
+    /// A factor on the box, both ways.
+    pub scale: f64,
+    /// Its numbers' keys, by a fraction of the clip.
+    pub tracks: MaskTracks,
+}
+
+impl RidingMask {
+    /// A mask with no keys, at a scale of one.
+    pub fn still(base: StackedMask) -> RidingMask {
+        RidingMask {
+            base,
+            scale: 1.0,
+            tracks: MaskTracks::default(),
+        }
+    }
+
+    /// The mask at `x`, a fraction of the clip: its keyed numbers at their
+    /// rides' values and its box scaled.
+    pub fn at(&self, x: f64) -> StackedMask {
+        let shape = self.tracks.mask_at(self.base.shape, x);
+        let scale = self.tracks.scale.value_at(x, self.scale).max(0.001);
+        StackedMask {
+            shape: ShapeMask {
+                width: shape.width * scale,
+                height: shape.height * scale,
+                ..shape
+            },
+            opacity: self
+                .tracks
+                .opacity
+                .value_at(x, self.base.opacity)
+                .clamp(0.0, 1.0),
+            expand: self
+                .tracks
+                .expand
+                .value_at(x, self.base.expand)
+                .clamp(-0.5, 0.5),
+            ..self.base
+        }
+    }
+}
+
 impl Animation {
     /// True when no property has a key.
     pub fn is_empty(&self) -> bool {
@@ -306,9 +436,10 @@ impl Animation {
             && self.offset_x.is_empty()
             && self.offset_y.is_empty()
             && self.rotation.is_empty()
+            && self.stretch_x.is_empty()
+            && self.stretch_y.is_empty()
             && self.opacity.is_empty()
             && self.volume.is_empty()
-            && self.mask.is_empty()
     }
 
     /// The clip's transform at `x`, a fraction of its length.
@@ -318,8 +449,8 @@ impl Animation {
             offset_x: base.offset_x + self.offset_x.value_at(x, 0.0),
             offset_y: base.offset_y + self.offset_y.value_at(x, 0.0),
             rotation: base.rotation + self.rotation.value_at(x, 0.0),
-            stretch_x: base.stretch_x,
-            stretch_y: base.stretch_y,
+            stretch_x: (base.stretch_x * self.stretch_x.value_at(x, 1.0)).max(0.001),
+            stretch_y: (base.stretch_y * self.stretch_y.value_at(x, 1.0)).max(0.001),
         }
     }
 
@@ -340,8 +471,68 @@ impl Animation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_slice_plays_the_part_of_the_ride_it_was_cut_from() {
+        let track = Track::new(vec![
+            Key {
+                at: 0.0,
+                value: 0.0,
+                ease: Ease::LINEAR,
+            },
+            Key {
+                at: 0.5,
+                value: 10.0,
+                ease: Ease::LINEAR,
+            },
+            Key {
+                at: 1.0,
+                value: 0.0,
+                ease: Ease::LINEAR,
+            },
+        ]);
+        let part = track.slice(0.25, 0.75);
+        for (x, whole) in [(0.0, 0.25), (0.5, 0.5), (1.0, 0.75), (0.25, 0.375)] {
+            let (a, b) = (part.value_at(x, 0.0), track.value_at(whole, 0.0));
+            assert!((a - b).abs() < 1e-9, "{x}: {a} vs {b}");
+        }
+        assert!(Track::default().slice(0.0, 0.5).is_empty());
+        assert_eq!(track.slice(0.5, 0.5).value_at(0.3, 0.0), 10.0);
+    }
+
     fn key(at: f64, value: f64, ease: Ease) -> Key {
         Key { at, value, ease }
+    }
+
+    /// A split's second half, its keys where the whole had them: the ride
+    /// went from 100% at the clip's start to 227% before the cut, held
+    /// there, and the half's first frame is at 227%, not the 100% of the
+    /// key furthest back (#988). A half after every key holds the last.
+    #[test]
+    fn a_cut_clip_plays_its_stretch_of_the_ride() {
+        let half = Track::new(vec![
+            key(-2.0, 1.0, Ease::LINEAR),
+            key(-0.25, 2.27, Ease::LINEAR),
+            key(2.0, 2.27, Ease::LINEAR),
+        ]);
+        for x in [0.0, 1e-6, 0.5, 1.0] {
+            let value = half.value_at(x, 1.0);
+            assert!((value - 2.27).abs() < 1e-9, "at {x}: {value}");
+        }
+        assert!(half.keys().iter().all(|key| (0.0..=1.0).contains(&key.at)));
+
+        let rising = Track::new(vec![
+            key(-1.0, 0.0, Ease::LINEAR),
+            key(1.0, 2.0, Ease::LINEAR),
+        ]);
+        assert!((rising.value_at(0.0, 0.0) - 1.0).abs() < 1e-9);
+        assert!((rising.value_at(1.0, 0.0) - 2.0).abs() < 1e-9);
+
+        let after = Track::new(vec![
+            key(-3.0, 0.5, Ease::LINEAR),
+            key(-1.0, 0.8, Ease::LINEAR),
+        ]);
+        assert_eq!(after.value_at(0.0, 1.0), 0.8);
+        assert_eq!(after.value_at(1.0, 1.0), 0.8);
     }
 
     #[test]
@@ -372,6 +563,10 @@ mod tests {
                 key(0.0, 0.5, Ease::LINEAR),
                 key(1.0, 0.0, Ease::LINEAR),
             ]),
+            stretch_x: Track::new(vec![
+                key(0.0, 1.0, Ease::LINEAR),
+                key(1.0, 2.0, Ease::LINEAR),
+            ]),
             opacity: Track::new(vec![
                 key(0.0, 0.0, Ease::LINEAR),
                 key(0.5, 1.0, Ease::LINEAR),
@@ -383,14 +578,17 @@ mod tests {
             offset_x: 0.1,
             offset_y: -0.2,
             rotation: 10.0,
-            stretch_x: 1.0,
-            stretch_y: 1.0,
+            stretch_x: 0.5,
+            stretch_y: 0.8,
         };
         let mid = animation.transform_at(base, 0.5);
         assert!((mid.scale - 1.5).abs() < 1e-12);
         assert!((mid.offset_x - 0.35).abs() < 1e-12);
         assert_eq!(mid.offset_y, -0.2);
         assert_eq!(mid.rotation, 10.0);
+        // A pull is a factor, as the scale is, and each axis rides alone.
+        assert!((mid.stretch_x - 0.75).abs() < 1e-12);
+        assert_eq!(mid.stretch_y, 0.8);
         assert!((animation.opacity_at(0.8, 0.25) - 0.4).abs() < 1e-6);
         assert_eq!(animation.opacity_at(0.8, 0.9), 0.8);
         assert!(!animation.is_empty());
@@ -399,29 +597,40 @@ mod tests {
 
     #[test]
     fn a_mask_rides_its_keys_absolutely() {
-        let mut animation = Animation::default();
-        animation.mask.width = Track::new(vec![
-            key(0.0, 0.2, Ease::LINEAR),
-            key(1.0, 0.6, Ease::LINEAR),
-        ]);
-        animation.mask.feather = Track::new(vec![
-            key(0.0, 0.0, Ease::LINEAR),
-            key(0.5, 2.0, Ease::LINEAR),
-        ]);
-        assert!(!animation.is_empty());
-        let base = ShapeMask {
-            width: 5.0,
-            x: 0.1,
-            ..ShapeMask::default()
+        let tracks = MaskTracks {
+            width: Track::new(vec![
+                key(0.0, 0.2, Ease::LINEAR),
+                key(1.0, 0.6, Ease::LINEAR),
+            ]),
+            feather: Track::new(vec![
+                key(0.0, 0.0, Ease::LINEAR),
+                key(0.5, 2.0, Ease::LINEAR),
+            ]),
+            opacity: Track::new(vec![
+                key(0.0, 1.0, Ease::LINEAR),
+                key(1.0, 0.0, Ease::LINEAR),
+            ]),
+            ..MaskTracks::default()
         };
-        let mid = animation.mask.mask_at(base, 0.5);
+        assert!(!tracks.is_empty());
+        let riding = RidingMask {
+            base: StackedMask::adding(ShapeMask {
+                width: 5.0,
+                x: 0.1,
+                ..ShapeMask::default()
+            }),
+            scale: 2.0,
+            tracks,
+        };
+        let mid = riding.at(0.5);
         assert!(
-            (mid.width - 0.4).abs() < 1e-12,
-            "the key, not a factor on 5"
+            (mid.shape.width - 0.8).abs() < 1e-12,
+            "the key, not a factor on 5, then the scale"
         );
-        assert_eq!(mid.x, 0.1, "an unkeyed number is the base's");
-        assert_eq!(mid.feather, 1.0, "held to its range");
-        assert!((animation.mask.mask_at(base, 0.25).feather - 1.0).abs() < 1e-12);
+        assert_eq!(mid.shape.x, 0.1, "an unkeyed number is the base's");
+        assert_eq!(mid.shape.feather, 1.0, "held to its range");
+        assert!((mid.opacity - 0.5).abs() < 1e-12);
+        assert!((riding.at(0.25).shape.feather - 1.0).abs() < 1e-12);
     }
 
     #[test]

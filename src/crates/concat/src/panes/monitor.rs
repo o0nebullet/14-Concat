@@ -19,11 +19,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use concat_doc::model::{Frame, Media, Model};
 use concat_host::preview::FrameSpec;
-use concat_project::model::Project;
+
+use crate::doc_view;
 
 use crate::host::{spawn_detached, spawn_frame};
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 use crate::panes::Msg;
 use crate::studio::Studio;
 
@@ -119,6 +121,9 @@ pub struct MonitorPane {
     /// Said once per project: a monitor that cannot decode says so, and
     /// then stops repeating itself.
     failed: bool,
+    /// Said once a run: the picture is drawn on the CPU, slower and without
+    /// effects, since no graphics device would draw it.
+    told_slow: bool,
     /// 0 Full, 1 Half, 2 Quarter of the output size, by timeline id. Kept
     /// per timeline because the cost it trades against is the timeline's
     /// frame - a 4K cut wants the quarter setting that a 1080p cut beside
@@ -173,12 +178,11 @@ impl Cadence {
     fn report(&mut self, fps: f64) {
         if self.shown > 0 {
             log::info!(
-                "playback: {} frames shown at {fps:.3} fps, {} repeated, {} skipped, \
-                 worst wait {} ms",
+                "playback: {} frames shown at {fps:.3} fps · {} repeated, {} skipped · worst wait {}",
                 self.shown,
                 self.repeated,
                 self.skipped,
-                self.worst.as_millis(),
+                concat_log::span(self.worst),
             );
         }
         *self = Self::default();
@@ -210,7 +214,7 @@ impl MonitorPane {
             }
             MonitorMsg::Frame(result, spec, Lane::Main) => {
                 self.busy = false;
-                let fps = studio.project().active().video.rate();
+                let fps = f64::from(studio.frame_rate());
                 let wait = self.asked.take().map(|at| at.elapsed()).unwrap_or_default();
                 if spec.moving && result.is_ok() {
                     self.cadence
@@ -237,8 +241,10 @@ impl MonitorPane {
                 }
             }
             MonitorMsg::QualityChanged(index) => {
-                let id = studio.project().active_timeline_id.clone();
-                self.quality.insert(id, (index.max(0) as usize).min(2));
+                if let Some(id) = doc_view::showing(studio.doc()) {
+                    self.quality
+                        .insert(id.to_string(), (index.max(0) as usize).min(2));
+                }
                 self.request(studio, Lane::Main);
             }
             MonitorMsg::Opened => self.failed = false,
@@ -263,6 +269,10 @@ impl MonitorPane {
                         .map_err(|error| format!("preview texture: {error}"))
                 }),
             Ok(Picture::Pixels(bytes, width, height, _)) => {
+                if !self.told_slow && studio.host.monitor.drawn_slowly() {
+                    self.told_slow = true;
+                    studio.warn(&t("monitor.drawnSlowly"));
+                }
                 let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                     &bytes, width, height,
                 );
@@ -276,20 +286,32 @@ impl MonitorPane {
                 self.inexact = !exact;
             }
             Err(error) => {
-                log::warn!("preview: {error}");
+                log::warn!(
+                    "preview: a frame could not be drawn: {error}; the monitor shows the last one it had"
+                );
                 if !self.failed {
                     self.failed = true;
-                    studio.notify(&tf("monitor.previewFailed", &[&error]), true);
+                    // The chain above is for the log. A file that has gone
+                    // is said in a sentence, by its name: the chain names
+                    // its whole path twice and reads as a stack trace.
+                    let media: Vec<&Media> = doc_view::bin(studio.committed())
+                        .map(|(_, media)| media)
+                        .collect();
+                    let said = match missing_source(&error, &media) {
+                        Some(name) => tf("monitor.previewMissing", &[&name]),
+                        None => tf("monitor.previewFailed", &[&error]),
+                    };
+                    studio.notify(&said, true);
                 }
             }
         }
     }
 
-    /// The quality tier for the project's active timeline: 0 full, 1
-    /// half, 2 quarter. Half until chosen.
-    pub fn quality_of(&self, project: &Project) -> usize {
-        self.quality
-            .get(&project.active_timeline_id)
+    /// The quality tier for the sequence showing: 0 full, 1 half, 2
+    /// quarter. Half until chosen, and chosen for each timeline apart.
+    pub fn quality_of(&self, doc: &Model) -> usize {
+        doc_view::showing(doc)
+            .and_then(|id| self.quality.get(&id.to_string()))
             .copied()
             .unwrap_or(1)
     }
@@ -342,30 +364,29 @@ impl MonitorPane {
         if !refine {
             self.rest.stop();
         }
-        let (width, height) =
-            Self::frame_size(self.quality_of(studio.project()), studio.output_size());
+        let quality = self.quality_of(studio.doc());
+        let (width, height) = Self::frame_size(quality, studio.output_size());
         let Some((clips, settings)) = studio.preview_clips() else {
             return;
         };
-        let quality = self.quality_of(studio.project());
+        let frame = doc_view::sequence(studio.doc())
+            .map_or_else(Frame::hd, |sequence| sequence.frame.clone());
         let spec = FrameSpec {
             time: f64::from(time),
             width,
             height,
             moving,
-            // Playback reads the proxies at Half and Quarter; Full plays
-            // the files themselves, or Full would be the proxy blurred up.
-            // With proxies off in Settings it plays the files at every
-            // quality, a proxy left from before included.
-            proxy: studio.prefs.proxies
-                && (studio.playing || studio.source.as_ref().is_some_and(|source| source.playing))
-                && quality > 0,
-            color_space: studio.project().active().video.color_space,
-            canvas: studio.project().active().video.canvas,
+            color_space: concat_export::ColorSpace::of(&frame.color),
+            canvas: [
+                frame.canvas.r,
+                frame.canvas.g,
+                frame.canvas.b,
+                frame.canvas.a,
+            ],
             nearest,
         };
         if !studio.playing {
-            self.cadence.report(studio.project().active().video.rate());
+            self.cadence.report(frame.rate.display_per_second());
         }
         let monitor = studio.host.monitor.clone();
         if refine {
@@ -417,9 +438,58 @@ impl MonitorPane {
     }
 }
 
+/// The name of the project's file a frame's error is about, when that file
+/// is no longer on disk. Matched on the paths the project holds rather than
+/// on the decoder's wording, so it holds whatever words the chain is in;
+/// the check on disk keeps a file that is there but would not decode from
+/// being called missing.
+fn missing_source(error: &str, media: &[&Media]) -> Option<String> {
+    media
+        .iter()
+        .filter(|item| !item.path.is_empty() && error.contains(item.path.as_str()))
+        .find(|item| !std::path::Path::new(&item.path).exists())
+        .map(|item| {
+            std::path::Path::new(&item.path).file_name().map_or_else(
+                || item.name.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn media(path: &str) -> Media {
+        Media {
+            path: path.to_owned(),
+            name: "shown name".to_owned(),
+            ..Media::default()
+        }
+    }
+
+    /// A gone file is named, not pathed; one on disk that failed some other
+    /// way is not called missing, and an error about no project file is left
+    /// as it is.
+    #[test]
+    fn a_missing_source_is_named_by_its_file() {
+        let gone = std::env::temp_dir().join("concat-test-gone/clip-1.mp4");
+        let gone = gone.to_string_lossy().into_owned();
+        let error = format!(
+            "no layer decoded for the paused preview: {gone}: open failed for {gone}: No such file or directory"
+        );
+        let here = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(
+            missing_source(&error, &[&media(&here), &media(&gone)]),
+            Some("clip-1.mp4".to_owned())
+        );
+        let broken = format!("decode failed for {here}: bad data");
+        assert_eq!(missing_source(&broken, &[&media(&here)]), None);
+        assert_eq!(
+            missing_source("preview texture: lost", &[&media(&gone)]),
+            None
+        );
+    }
 
     #[test]
     fn a_frame_is_even_sided_and_never_vanishes() {
@@ -453,15 +523,19 @@ mod tests {
 
     #[test]
     fn quality_is_half_until_chosen_and_kept_per_timeline() {
+        use concat_doc::commands::Command;
         let mut pane = MonitorPane::default();
-        let mut project = Project {
-            active_timeline_id: "a".to_owned(),
-            ..Project::default()
-        };
-        assert_eq!(pane.quality_of(&project), 1);
-        pane.quality.insert("a".to_owned(), 2);
-        assert_eq!(pane.quality_of(&project), 2);
-        project.active_timeline_id = "b".to_owned();
-        assert_eq!(pane.quality_of(&project), 1, "another timeline has its own");
+        let mut bench = doc_view::bench::Bench::new();
+        let first = doc_view::showing(bench.doc()).expect("a timeline");
+        assert_eq!(pane.quality_of(bench.doc()), 1);
+        pane.quality.insert(first.to_string(), 2);
+        assert_eq!(pane.quality_of(bench.doc()), 2);
+        bench.apply(&Command::AddTimeline);
+        assert_ne!(doc_view::showing(bench.doc()), Some(first));
+        assert_eq!(
+            pane.quality_of(bench.doc()),
+            1,
+            "another timeline has its own"
+        );
     }
 }

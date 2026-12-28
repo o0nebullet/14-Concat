@@ -9,7 +9,7 @@
 //! different file - the window debounces and drops stale results, so a slow
 //! decode never wedges anything but itself.
 //!
-//! With the `gpu` feature and a device from [`Monitor::with_gpu`], a frame
+//! With the `gpu` feature and a device from [`Monitor::with_gpu_watching`], a frame
 //! is drawn on that device and handed back as a texture: decoded pictures
 //! go up once, the composite happens where it is shown, and no pixel comes
 //! back down. A frame is therefore two calls and not one -
@@ -20,13 +20,31 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use concat_doc::model::Frame as DocumentSettings;
+use concat_export::ColorSpace;
 use concat_export::ExportClip;
-use concat_project::DocumentSettings;
-use concat_project::model::ColorSpace;
 
-/// How far ahead of the playhead playback opens the file a cut leads to;
-/// see [`Monitor::prefetch`].
-const NEXT_CUT: f64 = 1.0;
+/// How many seconds before a cut playback begins to get a reader to it; see
+/// [`Monitor::prepare_cuts`]. Reaching a frame can mean decoding eight
+/// seconds of 4K from the keyframe before it, which takes about one, and
+/// layers that cut together wait for each other. A second on a phone: its
+/// chip has few decoders, and one taken this early is one a layer that is
+/// playing goes without.
+const CUTS_AHEAD: f64 = if cfg!(target_os = "android") {
+    1.0
+} else {
+    3.0
+};
+
+/// A cut playback is coming to: when and on which track, the file, and the
+/// instant in it. Two that lead to one place in a file are still two, each
+/// with a reader to play on from there.
+type Cut = (
+    concat_core::time::Rational,
+    usize,
+    PathBuf,
+    concat_core::time::Rational,
+);
 
 /// A frame request: the instant and the size, with the clips coming from
 /// the session that owns them.
@@ -41,12 +59,6 @@ pub struct FrameSpec {
     /// The picture is moving - playing - rather than paused or scrubbed:
     /// what tells the scheduler which way to decode ahead.
     pub moving: bool,
-    /// Read each file's proxy where it has one - the low stand-in that
-    /// keeps playback smooth - rather than the file. A moving picture at
-    /// less than full quality; at Full the file itself plays, since a
-    /// proxy drawn at full size is a blur, which is what Full was picked
-    /// against.
-    pub proxy: bool,
     /// What the timeline is output in: an HDR one keeps its clips' light
     /// above white and is rolled off for the SDR screen.
     pub color_space: ColorSpace,
@@ -67,9 +79,9 @@ pub struct Monitor {
     /// and scrubbing ask for many instants of one document, and the plan
     /// is the half of a frame that does not depend on the instant.
     plan: Arc<Mutex<Option<PlanEntry>>>,
-    /// The files a coming cut leads into that playback has already sent
-    /// to be opened early, so each is opened once and not once a frame.
-    early: Arc<Mutex<Vec<PathBuf>>>,
+    /// The coming cuts playback has already sent a reader to, so each is
+    /// sent one once and not once a frame.
+    early: Arc<Mutex<Vec<Cut>>>,
     #[cfg(feature = "gpu")]
     gpu: Option<Arc<Mutex<concat_render::WgpuCompositor>>>,
 }
@@ -109,27 +121,26 @@ impl Monitor {
 
     /// A monitor that composites on `device` - the window's - so
     /// [`Monitor::texture_of`] yields textures the window shows as they
-    /// are.
-    #[cfg(feature = "gpu")]
-    pub fn with_gpu(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        Self::with_gpu_watching(device, queue, Arc::default())
-    }
-
-    /// [`Monitor::with_gpu`] on a device whose lost callback sets `lost`:
+    /// are. The device's lost callback sets `lost`:
     /// from then on the monitor's frames are errors, not black pictures
-    /// drawn on a device that is gone.
+    /// drawn on a device that is gone. Its uncaptured-error handler adds
+    /// to `uncaught`, so a frame drawn under an error no scope caught is
+    /// known to be wrong (see `WgpuCompositor::counting`).
     #[cfg(feature = "gpu")]
     pub fn with_gpu_watching(
         device: wgpu::Device,
         queue: wgpu::Queue,
         lost: Arc<std::sync::atomic::AtomicBool>,
+        uncaught: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             pool: Arc::clone(crate::scheduler().pool()),
             plan: Arc::new(Mutex::new(None)),
             early: Arc::new(Mutex::new(Vec::new())),
             gpu: Some(Arc::new(Mutex::new(
-                concat_render::WgpuCompositor::with_device(device, queue).watching(lost),
+                concat_render::WgpuCompositor::with_device(device, queue)
+                    .watching(lost)
+                    .counting(uncaught),
             ))),
         }
     }
@@ -184,6 +195,31 @@ impl Monitor {
         }
     }
 
+    /// The graphics adapter frames are composited on, as its back end and
+    /// its name ("Metal", "Apple M5"): the window's device where the
+    /// monitor was given one, the shared headless compositor's otherwise,
+    /// once it has drawn a frame. None when frames are drawn on the
+    /// processor. What a test of pictures needs to know which family of
+    /// adapters drew the one it is judging.
+    pub fn adapter(&self) -> Option<(String, String)> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu.as_ref() {
+            let info = gpu.lock().unwrap_or_else(|e| e.into_inner()).adapter_info();
+            return Some((format!("{:?}", info.backend), info.name));
+        }
+        if concat_export::previews_on_cpu() {
+            return None;
+        }
+        concat_export::headless_adapter()
+    }
+
+    /// Holds a title the pool serves under `path`, a content key, as the
+    /// part of its canvas with ink; once per name. See
+    /// `ReaderPool::hold_sparse`.
+    pub fn hold_sparse(&self, path: &std::path::Path, still: Arc<concat_media::SparseStill>) {
+        self.pool.hold_sparse(path, still);
+    }
+
     /// Makes `frame` the still the pool serves under `path`, a name no
     /// file has; see `ReaderPool::hold_still`.
     pub fn hold_still(&self, path: &std::path::Path, frame: Arc<concat_core::frame::Frame>) {
@@ -205,7 +241,7 @@ impl Monitor {
         spec: FrameSpec,
     ) -> Result<concat_export::PreviewSources, String> {
         let plan = self.plan_for(clips, settings, spec);
-        concat_export::preview_sources_of(&self.pool, &plan, spec.time, spec.proxy, spec.nearest)
+        concat_export::preview_sources_of(&self.pool, &plan, spec.time, spec.nearest)
     }
 
     /// Draws [`Monitor::frame_sources`] into a texture on the device this
@@ -271,7 +307,10 @@ impl Monitor {
         settings: &DocumentSettings,
         spec: FrameSpec,
     ) -> Arc<concat_export::PreviewPlan> {
-        let rate = (settings.rate_num, settings.rate_den);
+        let rate = (
+            i64::from(settings.rate.num()),
+            i64::from(settings.rate.den()),
+        );
         let mut slot = self
             .plan
             .lock()
@@ -308,35 +347,50 @@ impl Monitor {
     }
 
     /// The engine-composited frame at one instant, as raw RGBA bytes:
-    /// exactly `width * height * 4` of them.
+    /// exactly `width * height * 4` of them. The API's: a frame that could
+    /// not be drawn whole - its effects left out on the CPU, after the
+    /// device was lost - is an error, never a picture that is not it.
     pub fn frame(
         &self,
         clips: Arc<Vec<ExportClip>>,
         settings: &DocumentSettings,
         spec: FrameSpec,
     ) -> Result<Vec<u8>, String> {
-        self.frame_pixels(clips, settings, spec)
+        self.pixels_of(clips, settings, spec, true)
             .map(|(pixels, _)| pixels)
     }
 
-    /// [`Monitor::frame`], and whether every picture in it is the exact
-    /// one; see [`FrameSpec::nearest`].
+    /// [`Monitor::frame`] for the window, and whether every picture in it
+    /// is the exact one; see [`FrameSpec::nearest`]. A frame drawn on the
+    /// CPU without its effects is shown, and [`Monitor::drawn_slowly`]
+    /// says so.
     pub fn frame_pixels(
         &self,
         clips: Arc<Vec<ExportClip>>,
         settings: &DocumentSettings,
         spec: FrameSpec,
     ) -> Result<(Vec<u8>, bool), String> {
+        self.pixels_of(clips, settings, spec, false)
+    }
+
+    /// Whether [`Monitor::frame_pixels`] draws on the CPU: slower, and
+    /// without effects, since no device would.
+    pub fn drawn_slowly(&self) -> bool {
+        concat_export::previews_on_cpu()
+    }
+
+    fn pixels_of(
+        &self,
+        clips: Arc<Vec<ExportClip>>,
+        settings: &DocumentSettings,
+        spec: FrameSpec,
+        strict: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
         let plan = self.plan_for(clips, settings, spec);
-        let sources = concat_export::preview_sources_of(
-            &self.pool,
-            &plan,
-            spec.time,
-            spec.proxy,
-            spec.nearest,
-        )?;
+        let sources =
+            concat_export::preview_sources_of(&self.pool, &plan, spec.time, spec.nearest)?;
         let exact = sources.exact();
-        sources.pixels().map(|pixels| (pixels, exact))
+        sources.pixels(strict).map(|pixels| (pixels, exact))
     }
 
     /// Decode-ahead for the playback stream: hands the scheduler the next
@@ -357,53 +411,9 @@ impl Monitor {
             &plan,
             spec.time,
             frames.min(concat_media::prefetch::AHEAD),
-            spec.proxy,
         );
-        let fps = (settings.rate_num as f64 / settings.rate_den.max(1) as f64).max(1.0);
-        // The file a cut leads into, read a second early: opening a reader
-        // and seeking it costs more than the quarter second the frames
-        // ahead cover, so a cut would otherwise wait on it. Only files the
-        // frames ahead do not read already, and not pinned - this is to
-        // have the reader open and its first frames cached by the cut.
-        // Once per file: this runs every frame, the pool opens a reader
-        // outside its lock, and a file sent again before its first open
-        // finished would be opened again beside it.
-        let mut early = self
-            .early
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !spec.moving {
-            early.clear();
-        } else {
-            let far = concat_export::preview_moments(&plan, spec.time + NEXT_CUT, 1, spec.proxy)
-                .pop()
-                .map(|far| far.frames)
-                .unwrap_or_default();
-            let near = |path: &PathBuf| {
-                moments
-                    .iter()
-                    .any(|near| near.frames.iter().any(|read| &read.path == path))
-            };
-            // A file stays sent while a cut ahead or the frames ahead
-            // still read it; after that, a later cut into it opens it anew.
-            early.retain(|path| near(path) || far.iter().any(|read| &read.path == path));
-            let fresh: Vec<_> = far
-                .into_iter()
-                .filter(|request| {
-                    !request.still && !near(&request.path) && !early.contains(&request.path)
-                })
-                .collect();
-            early.extend(fresh.iter().map(|request| request.path.clone()));
-            if !fresh.is_empty() {
-                let pool = Arc::clone(&self.pool);
-                crate::scheduler().submit(concat_media::Priority::Filmstrip, move || {
-                    for request in &fresh {
-                        let _ = pool.frame(request);
-                    }
-                });
-            }
-        }
-        drop(early);
+        let fps = (f64::from(settings.rate.num()) / f64::from(settings.rate.den().max(1))).max(1.0);
+        self.prepare_cuts(&plan, spec);
         crate::scheduler().advance(
             concat_media::Cursor {
                 time: spec.time,
@@ -413,6 +423,148 @@ impl Monitor {
             1.0 / fps,
             moments,
         );
+    }
+
+    /// Gets a reader to each cut playback is coming to, soonest first and
+    /// one at a time, before the frames ahead reach it; see
+    /// `concat_media::ReaderPool::prepare`. Asked every frame: a cut is
+    /// sent once, and again only when no reader could be spared for it. One
+    /// the playhead has passed, or jumped away from, is not begun.
+    fn prepare_cuts(&self, plan: &concat_export::PreviewPlan, spec: FrameSpec) {
+        let coming = if spec.moving {
+            concat_export::preview_cuts(plan, spec.time, CUTS_AHEAD)
+        } else {
+            Vec::new()
+        };
+        let cut = |next: &concat_export::Coming| -> Cut {
+            let request = &next.request;
+            (next.time, next.track, request.path.clone(), request.time)
+        };
+        let fresh: Vec<_> = {
+            let mut early = self
+                .early
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            early.retain(|sent| coming.iter().any(|next| cut(next) == *sent));
+            coming
+                .into_iter()
+                .filter(|next| {
+                    let cut = cut(next);
+                    let new = !early.contains(&cut);
+                    if new {
+                        early.push(cut);
+                    }
+                    new
+                })
+                .collect()
+        };
+        // As far into a clip as playback looks ahead of a cut is as far as
+        // its reader has to be ready for.
+        let most = concat_core::time::Rational::approximate(CUTS_AHEAD);
+        for next in fresh {
+            let lasts = most.map_or(next.lasts, |most| most.min(next.lasts));
+            let pool = Arc::clone(&self.pool);
+            let early = Arc::clone(&self.early);
+            crate::scheduler().submit(concat_media::Priority::Filmstrip, move || {
+                let cut = cut(&next);
+                let sent = || {
+                    early
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                };
+                if !sent().contains(&cut) {
+                    return;
+                }
+                // A file that will not open fails the frame itself too, and
+                // that has somewhere to say so.
+                if matches!(pool.prepare(&next.request, lasts), Ok(false)) {
+                    sent().retain(|sent| *sent != cut);
+                }
+            });
+        }
+    }
+
+    /// Compiles every packaged effect's pipeline for the window's device in
+    /// the background, so no effect waits on its compiler the first time
+    /// it is drawn - a look shown under the pointer in the Library, a
+    /// first frame of an effect just laid down. On a Mac the system keeps
+    /// what it compiled, so this is the first launch after an update: the
+    /// 85 packages took 86 ms each then, Chroma Key 580, and 1.5 ms after.
+    /// Direct3D 12 compiles with FXC in every process, so there it is every
+    /// launch. Half the cores compile at once; the compositor is held only
+    /// to take in each pipeline as it is done. The time is logged. Nothing
+    /// without a GPU, or on a software one.
+    #[cfg(feature = "gpu")]
+    pub fn warm_shaders(&self) {
+        let Some(gpu) = self.gpu.as_ref().map(Arc::clone) else {
+            return;
+        };
+        // Not on a software adapter: its compiles are the CPU's, and Chroma
+        // Key's has lost WARP its device (#673) - a warm-up must never take
+        // the device of a machine that never uses the effect.
+        let software = gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapter_info()
+            .device_type
+            == concat_render::wgpu::DeviceType::Cpu;
+        if software {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("concat shader warm-up".to_owned())
+            .spawn(move || {
+                let begun = std::time::Instant::now();
+                let catalogue = concat_effects::Catalogue::builtin();
+                let passes: Vec<concat_core::shader::ShaderPass> = catalogue
+                    .packages()
+                    .filter_map(|package| {
+                        let shader = package.shader()?;
+                        let values = package.resolve(&Default::default());
+                        Some(shader.pass(
+                            &values,
+                            &package.manifest.params,
+                            1.0,
+                            package.lut().cloned(),
+                            None,
+                        ))
+                    })
+                    .collect();
+                let forge = {
+                    let mut compositor = gpu.lock().unwrap_or_else(|e| e.into_inner());
+                    let wanted: Vec<concat_core::shader::ShaderPass> = passes
+                        .iter()
+                        .filter(|pass| !compositor.has_shader(&pass.key))
+                        .cloned()
+                        .collect();
+                    (compositor.forge(&wanted), wanted)
+                };
+                let (forge, wanted) = forge;
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, |cores| (cores.get() / 2).max(1))
+                    .min(wanted.len().max(1));
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            loop {
+                                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(pass) = wanted.get(at) else {
+                                    return;
+                                };
+                                let forged = forge.compile(pass);
+                                gpu.lock().unwrap_or_else(|e| e.into_inner()).adopt(forged);
+                            }
+                        });
+                    }
+                });
+                log::info!(
+                    "effects: {} pipelines ready in {:.2} s",
+                    wanted.len(),
+                    begun.elapsed().as_secs_f64()
+                );
+            })
+            .ok();
     }
 
     /// Forgets the kept plan, so the next frame builds it again: for when

@@ -5,7 +5,7 @@ workspace's `[patch.crates-io]`. Each is the published version the
 `Cargo.lock` names, so an upgrade is: copy the new version in, re-apply
 the change, and read it again.
 
-## i-slint-renderer-skia 1.18.1
+## i-slint-renderer-skia 1.19.1
 
 Text on a 1x Windows screen read soft and grey (jub0t/concat#278). Three
 changes, all marked `Concat:` in the source:
@@ -36,6 +36,16 @@ And one for Android, marked the same way:
   Vulkan driver wgpu can use got no window and the app closed as it
   opened. On Android the wgpu surface is tried first and OpenGL ES after
   it, the way `create_default_surface` falls back on every other platform.
+
+And one for Linux, marked the same way:
+
+- `font_cache.rs`, `typeface_maker`: the cache's font manager only makes
+  typefaces from bytes the text layout has already read, but on Linux
+  making the system manager lists every family of every installed font
+  through fontconfig, on the thread drawing the window's first frame. With
+  a few thousand fonts the window never appeared (jub0t/concat#1009). On
+  Linux the cache takes the manager with no fonts of its own, which makes
+  the same typefaces and lists nothing.
 
 Nothing else differs from the published crate.
 
@@ -86,3 +96,51 @@ existing shared-library build and CPU backend selection are unchanged.
 Apart from the changes documented here, the copy matches the published
 crate. When refreshing it, check whether the new whisper.cpp already
 includes this fix before reapplying it.
+
+## wgpu-hal 30.0.1
+
+wgpu's memory gates refuse a resource once the driver's budget is 95%
+spent and lose the device at 99% (Concat opens every device with them;
+see `MEMORY_BUDGET` in concat-render's gpu.rs). On Vulkan the published
+crate checks the heap of the memory type gpu-allocator *prefers*. For a
+buffer the CPU writes (`MemoryLocation::CpuToGpu`) that is a type both
+device-local and host-visible, which on a card without resizable BAR is
+the BAR: a 256 MB heap every program on the machine shares, whose budget
+of 88-120 MB is likely true. gpu-allocator puts such a buffer in plain
+host memory when the BAR is full; the gate refused it first. A 2 GB NVIDIA
+card with 1.5 GB free refused a 208-byte buffer, its next device would not
+open, and the window's device was lost at the next submit over the same
+heap (jub0t/concat#746). Two changes, marked `Concat:` in
+`src/vulkan/device.rs`:
+
+- `error_if_would_oom_on_resource_allocation`: where the preferred heap is
+  past the gate, a `CpuToGpu` request is gated on the heap of the first
+  host-visible, host-coherent type it may use, the one gpu-allocator falls
+  back to, and allowed when that heap has room.
+- `check_if_oom`: the BAR (`MemoryProperties::is_bar`: a device-local heap
+  only host-visible types live on, beside a larger device-local heap) is
+  left out of the device-loss gate. Only buffers the CPU writes land there,
+  and they move to system memory once it is full, so the card's own memory,
+  which the gate protects, is no fuller for it.
+
+Textures, buffers the GPU alone uses, readback buffers and Direct3D 12 are
+gated exactly as published. Nothing else differs from the published crate;
+`Cargo.lock` and the registry metadata files are left out. Drop the copy
+once wgpu's own gate follows the allocator's fallback.
+
+## wgpu-core 30.0.1
+
+A wait with a time limit reads how far the device has got, then tidies up
+what is done and learns whether the queue is empty. When the wait timed out
+and another thread retires the last of the work between the two, the
+published crate finds an empty queue short of what was waited for and
+asserts, which ends the process. Concat waits in looks of a few
+milliseconds (`WAIT_SLICE` in concat-render's gpu.rs) on a device the
+monitor, the effect cards and an export share, so it can meet this on any
+slow frame.
+
+One change, marked `Concat:` in `src/device/resource.rs`
+(`Device::maintain`): whether the wait got there is kept, and an empty
+queue after a wait that did not is answered as the timeout it was. wgpu 31
+does the same. Nothing else differs from the published crate; `Cargo.lock`
+and the registry metadata files are left out. Drop the copy with wgpu 31.

@@ -29,6 +29,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use concat_doc::commands::{
+    ClipMove, Command, Edge as TrimEdge, Framing, ItemPatch, KeyProperty, LaneFlag,
+};
+use concat_doc::model::{
+    self, Content, Effect, Item, ItemId, LaneId, MediaId, Model as Doc, TextAlign, Title,
+};
+use concat_doc::{AnyId, Document, Tick, TickDur, TickLen};
 use concat_effects::Catalogue;
 use concat_effects::manifest::Kind as PackageKind;
 use concat_effects::manifest::ParamType;
@@ -37,33 +44,58 @@ use concat_host::{
     AnalyseRequest, Cutouts, EnhanceRequest, ProjectInfo, RegionRequest, Session, media, projects,
     templates,
 };
-use concat_media::{Pyramid, jpeg};
-use concat_project::commands::{ClipMove, ClipPatch, TrackFlag, TrimEdge};
-use concat_project::model::{
-    self, AppliedFilter, Clip, Project, TextAlign, TextStyle, Timeline, Track, Transition,
-};
-use concat_project::{Command, PlayheadSide};
+use concat_media::Pyramid;
+
+use crate::doc_view::{self, Kind};
+
+/// The item an edit made, as the panels hold its id.
+fn made_item(created: Option<AnyId>) -> Option<String> {
+    created
+        .and_then(|id| id.typed::<ItemId>())
+        .map(|id| id.to_string())
+}
+
+/// The colour the sequence showing is output in; SDR with none.
+fn colour_of_showing(doc: &Doc) -> model::ColorSpace {
+    doc_view::sequence(doc).map_or(model::ColorSpace::Sdr, |sequence| {
+        sequence.frame.color.clone()
+    })
+}
 
 mod backdrop;
-mod consolidate;
-use consolidate::MergeJob;
+mod beats;
+mod crop;
 mod masking;
+mod masks;
 use masking::{MaskFrame, MaskGrip};
 mod bin;
 mod chains;
+mod consolidate;
+#[cfg(test)]
+mod copy_tests;
 mod edit;
 mod gestures;
 mod inspector;
 mod keyboard;
 mod keyframes;
+mod listed;
+mod look_panel;
 mod menus;
+#[cfg(test)]
+mod merge_words_tests;
 mod monitor;
+mod paste_settings;
 mod placing;
 mod project_files;
 mod publish;
 mod speech;
+#[cfg(test)]
+mod speed_curve_tests;
 mod stage;
 mod text;
+mod text_shelf;
+mod toast;
+pub use toast::ToastState;
 mod vision;
 mod voice;
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -72,15 +104,14 @@ use crate::dock::{
     Dock, DockLayout, SEAT_GAP, default_dock, lay_out, nearest_row, row_at, row_top,
 };
 use crate::format::{
-    WAVE_BAR, WAVE_PITCH, colour_of, frames_timecode, hex_of, hex_rgba, hex_with_alpha, rate_label,
-    running_time, wave_columns, wave_path, when_phrase,
+    WAVE_BAR, WAVE_PITCH, frames_timecode, running_time, wave_columns, wave_path, when_phrase,
 };
 use crate::grading;
 use crate::host::{
     CachedStrip, Host, MediaArt, MediaPoster, WindowArt, cached_media_art, cached_window_art,
     image_at, image_of, media_peaks, media_poster, media_strip, on_ui_in_project, spawn, spawn_art,
-    spawn_in_project, spawn_poster, spawn_strip, spawn_wave, strip_window, window_art, window_span,
-    window_start,
+    spawn_in_project, spawn_long, spawn_long_in_project, spawn_poster, spawn_strip, spawn_wave,
+    strip_window, window_art, window_span, window_start,
 };
 use crate::i18n::{self, t, tf};
 use crate::keymap;
@@ -167,19 +198,21 @@ struct EnhanceReadout {
     /// The scale a run would make, once to four times: Auto's, or the ask
     /// held to what this file may take.
     scale: f32,
-    /// What Auto comes to for this file, and the most it may be enlarged:
-    /// as far as 2K, never past the model's four times.
-    auto_scale: f32,
+    /// The most this file may be enlarged: as far as 2K, never past the
+    /// model's four times.
     max_scale: f32,
     /// The file's size and the copy's, "1280 × 720" and "2560 × 1440".
     source: String,
     output: String,
     /// Why the scale cannot move, or empty.
     size_note: String,
-    /// Before, after and the estimate for a whole run - its time, its
-    /// frames and each frame's time, the last two empty for a still - when
-    /// a preview of these settings is on hand.
-    preview: Option<(slint::Image, slint::Image, (String, String, String))>,
+    /// Before, after and how long a whole run would take, when a preview
+    /// of these settings is on hand.
+    preview: Option<(slint::Image, slint::Image, String)>,
+    /// A preview may make itself, and what the model's download is in
+    /// whole megabytes while it is not here; see `SelectedClipData`.
+    ready: bool,
+    model_mb: i32,
 }
 
 impl EnhancePreview {
@@ -431,6 +464,12 @@ pub const SHELF_KINDS: [PackageKind; 4] = [
     PackageKind::Transition,
 ];
 
+/// The sound packages Basic > Treatments switches on and off: a clip's
+/// loudness, its noise and its voice. They are switches there and nowhere
+/// a card, so the Library's sound shelf leaves them out; a sound layer,
+/// which has no Treatments page, still lists them in its own chain.
+pub const TREATMENTS: [&str; 3] = ["concat.loudness", "concat.denoise", "concat.enhance-voice"];
+
 /// `name` under the home directory, as a path string; empty when there is
 /// no home to speak of, and the form then asks for a folder outright.
 ///
@@ -449,15 +488,6 @@ pub(crate) fn home_folder(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The bottom-right notice: one at a time. The token is what the panel
-/// watches, bumped per notice so the same sentence said twice blinks twice.
-#[derive(Default)]
-pub struct ToastState {
-    pub token: i32,
-    pub message: String,
-    pub failed: bool,
-}
-
 /// Which edge of a clip a trim has hold of.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Edge {
@@ -468,7 +498,6 @@ pub enum Edge {
 /// Where one clip sat when a gesture began, so the whole set moves rigidly.
 pub struct MoveOrigin {
     pub clip: String,
-    pub start: f32,
     pub row: i32,
 }
 
@@ -483,13 +512,23 @@ pub enum Gesture {
         /// read live: an `Auto` lane resizes as clips land on it, which
         /// would move the very edges the next event measures against.
         lanes: Vec<f32>,
+        /// The pointer has left the dead zone around the press.
+        started: bool,
+        /// The clip was last shown lifted to a lane above by a neighbour in
+        /// its way, rather than resting against it: it takes a longer pull
+        /// back to come down again, so the two never flicker between.
+        lifted: bool,
     },
     Trim {
         clip: String,
         edge: Edge,
         start: f32,
         duration: f32,
-        source_start: f32,
+        /// The pointer has left the dead zone around the press.
+        started: bool,
+        /// The rest of the selection, trimmed at the same end by as much
+        /// as the pressed clip, each stopped at its own limits (#965).
+        with: Vec<String>,
     },
     /// Dragging a transition's duration handle on the timeline.
     TransitionResize {
@@ -518,6 +557,25 @@ pub enum Gesture {
         /// Half the picture's bounds at the press, in frame fractions, so
         /// an edge's position at any later scale is one multiplication.
         half: (f64, f64),
+    },
+    /// A grip dragged as a crop: the grabbed edges trim the picture where
+    /// it stands, or, with `slide`, the picture moves under its frame.
+    /// Every step is worked from the picture as the press found it.
+    StageCrop {
+        clip: String,
+        /// The picture at the press.
+        picture: Box<model::Picture>,
+        /// Its numbers at the playhead then.
+        stance: crop::Stance,
+        /// The source's size in its own pixels.
+        source: (f64, f64),
+        /// Which edges are grabbed, as seen: -1 left or top, 1 right or
+        /// bottom, 0 neither.
+        edges: (i8, i8),
+        /// The picture is slid under the frame; no edge moves.
+        slide: bool,
+        /// The press, in frame pixels.
+        from: (f64, f64),
     },
     /// An edge grip pulls one axis: the picture's stretch across or down,
     /// about its centre, measured along the box's own axis so a turned
@@ -604,8 +662,8 @@ pub struct ColourPick {
 /// Whether a clip of this kind has a picture of its own to take a colour
 /// off: a video or a still, decoded from its file. A title or a shape is
 /// drawn, and has no file to read the pixel from.
-fn picks_colour(kind: model::ClipKind) -> bool {
-    matches!(kind, model::ClipKind::Video | model::ClipKind::Image)
+fn picks_colour(kind: Kind) -> bool {
+    matches!(kind, Kind::Video | Kind::Image)
 }
 
 /// The colour about `(u, v)` of `frame`, in fractions of it: the mean of
@@ -732,14 +790,20 @@ pub struct Models {
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
     pub media: Rc<VecModel<MediaItemData>>,
+    pub media_way: Rc<VecModel<crate::ui::MediaCrumb>>,
+    pub templates: Rc<VecModel<TemplateCardData>>,
     pub video_effects: Rc<VecModel<EffectData>>,
     pub audio_effects: Rc<VecModel<EffectData>>,
     /// The catalogue's shelves, one list per kind, and the shelf labels.
     pub catalogue_effects: Rc<VecModel<CatalogueEntryData>>,
+    pub library_away: Rc<VecModel<crate::ui::ShelfAwayData>>,
     pub catalogue_filters: Rc<VecModel<CatalogueEntryData>>,
     /// The looks made from tables, for the Adjustments page's LUTs shelf.
     pub catalogue_luts: Rc<VecModel<CatalogueEntryData>>,
     pub catalogue_audio: Rc<VecModel<CatalogueEntryData>>,
+    /// The Library's sound-effect shelf: the same, less the treatments,
+    /// which are switches under Basic > Treatments and not cards.
+    pub catalogue_audio_library: Rc<VecModel<CatalogueEntryData>>,
     pub catalogue_transitions: Rc<VecModel<CatalogueEntryData>>,
     pub effect_groups: Rc<VecModel<SharedString>>,
     pub filter_groups: Rc<VecModel<SharedString>>,
@@ -773,12 +837,13 @@ pub struct Models {
     pub link_wheels: RefCell<HashMap<i32, Rc<VecModel<WheelData>>>>,
     pub link_curves: RefCell<HashMap<i32, Rc<VecModel<CurveData>>>>,
     pub curve_points: RefCell<HashMap<(i32, String), Rc<VecModel<CurvePointData>>>>,
-    /// The Speed tab's curve: its points and the presets' names, kept like
-    /// the colour curves' so a point being dragged is not dropped.
-    pub speed_points: Rc<VecModel<CurvePointData>>,
+    /// The Speed graph's points, kept like the rest so a point being
+    /// dragged is not dropped when the graph is published under the pointer.
+    pub ramp_points: Rc<VecModel<SpeedPointData>>,
     /// Which of them are chosen, one flag a point.
-    pub speed_chosen: Rc<VecModel<bool>>,
-    pub speed_presets: Rc<VecModel<SharedString>>,
+    pub curve_selected: Rc<VecModel<bool>>,
+    /// The speed presets' names, in the interface's language.
+    pub preset_labels: Rc<VecModel<SharedString>>,
     /// The keyframe cluster's rows and the libraries' views: synced like
     /// the rest, since a model handed over fresh is unequal to the last by
     /// identity and re-evaluates every binding on it.
@@ -798,6 +863,8 @@ pub struct Models {
     pub speech_model_details: Rc<VecModel<SharedString>>,
     pub speakers: Rc<VecModel<SharedString>>,
     pub speaker_details: Rc<VecModel<SharedString>>,
+    /// The speech sheet's languages; see `SpeechPane::language_rows`.
+    pub speech_languages: Rc<VecModel<SharedString>>,
     pub speaker_avatars: Rc<VecModel<crate::ui::AvatarData>>,
     pub speech_samples: Rc<VecModel<SharedString>>,
     /// The microphones the voiceover panel lists.
@@ -819,18 +886,29 @@ pub struct Models {
     pub seats: Rc<VecModel<SeatBox>>,
     pub dividers: Rc<VecModel<DockDivider>>,
     pub recents: Rc<VecModel<RecentProjectData>>,
-    /// The Text page's presets, published once from the loaded list.
-    pub text_presets: Rc<VecModel<TextPresetData>>,
-    /// The Latin ones, for the Text page's Styles shelf.
-    pub style_presets: Rc<VecModel<TextPresetData>>,
-    /// The rest, by the writing they are for, for its Languages shelf.
-    pub language_presets: Rc<VecModel<TextPresetData>>,
+    /// The Text page's cards, as its shelf and its search let through.
+    pub text_cards: Rc<VecModel<TextCardData>>,
+    /// Its shelves, by name.
+    pub text_groups: Rc<VecModel<SharedString>>,
+    /// The Text tab's styles, and the shown title's look; see `look_panel`.
+    pub look_cards: Rc<VecModel<TextCardData>>,
+    pub look_palette: Rc<VecModel<slint::Color>>,
+    pub look_fill: Rc<VecModel<slint::Color>>,
+    pub look_outlines: Rc<VecModel<crate::ui::LookOutlineData>>,
+    pub look_shadows: Rc<VecModel<crate::ui::LookShadowData>>,
     /// The families a title can be set in; see `Studio::font_families`.
     pub font_families: Rc<VecModel<SharedString>>,
     /// Those of them the font picker's search lets through.
     pub font_matches: Rc<VecModel<SharedString>>,
-    /// The text presets the captions' style search lets through.
-    pub caption_styles: Rc<VecModel<TextPresetData>>,
+    /// The caption styles' cards.
+    pub caption_cards: Rc<VecModel<crate::ui::CaptionStyleCard>>,
+    /// The caption list's rows.
+    pub caption_rows: Rc<VecModel<crate::ui::CaptionRowData>>,
+    /// The Transcript page's lines, the rows they were made from and the
+    /// laying out they are of.
+    pub transcript_lines: Rc<VecModel<crate::ui::TranscriptLineData>>,
+    pub transcript_shorts: Rc<VecModel<crate::ui::TranscriptShortData>>,
+    pub transcript_rows: RefCell<(u64, Vec<crate::panes::transcript::Row>)>,
 }
 
 impl Models {
@@ -842,12 +920,16 @@ impl Models {
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
+            media_way: Rc::new(VecModel::default()),
+            templates: Rc::new(VecModel::default()),
             video_effects: Rc::new(VecModel::default()),
             audio_effects: Rc::new(VecModel::default()),
             catalogue_effects: Rc::new(VecModel::default()),
+            library_away: Rc::new(VecModel::default()),
             catalogue_filters: Rc::new(VecModel::default()),
             catalogue_luts: Rc::new(VecModel::default()),
             catalogue_audio: Rc::new(VecModel::default()),
+            catalogue_audio_library: Rc::new(VecModel::default()),
             catalogue_transitions: Rc::new(VecModel::default()),
             effect_groups: Rc::new(VecModel::default()),
             filter_groups: Rc::new(VecModel::default()),
@@ -869,9 +951,9 @@ impl Models {
             link_wheels: RefCell::new(HashMap::new()),
             link_curves: RefCell::new(HashMap::new()),
             curve_points: RefCell::new(HashMap::new()),
-            speed_points: Rc::new(VecModel::default()),
-            speed_chosen: Rc::new(VecModel::default()),
-            speed_presets: Rc::new(VecModel::default()),
+            ramp_points: Rc::new(VecModel::default()),
+            curve_selected: Rc::new(VecModel::default()),
+            preset_labels: Rc::new(VecModel::default()),
             key_rows: Rc::new(VecModel::default()),
             key_editor_rows: Rc::new(VecModel::default()),
             key_marks: Rc::new(VecModel::default()),
@@ -884,6 +966,7 @@ impl Models {
             speech_model_details: Rc::new(VecModel::default()),
             speakers: Rc::new(VecModel::default()),
             speaker_details: Rc::new(VecModel::default()),
+            speech_languages: Rc::new(VecModel::default()),
             speaker_avatars: Rc::new(VecModel::default()),
             speech_samples: Rc::new(VecModel::default()),
             voiceover_devices: Rc::new(VecModel::default()),
@@ -901,12 +984,20 @@ impl Models {
             seats: Rc::new(VecModel::default()),
             dividers: Rc::new(VecModel::default()),
             recents: Rc::new(VecModel::default()),
-            text_presets: Rc::new(VecModel::default()),
-            style_presets: Rc::new(VecModel::default()),
-            language_presets: Rc::new(VecModel::default()),
+            text_cards: Rc::new(VecModel::default()),
+            text_groups: Rc::new(VecModel::default()),
+            look_cards: Rc::new(VecModel::default()),
+            look_palette: Rc::new(VecModel::default()),
+            look_fill: Rc::new(VecModel::default()),
+            look_outlines: Rc::new(VecModel::default()),
+            look_shadows: Rc::new(VecModel::default()),
             font_families: Rc::new(VecModel::default()),
             font_matches: Rc::new(VecModel::default()),
-            caption_styles: Rc::new(VecModel::default()),
+            caption_cards: Rc::new(VecModel::default()),
+            caption_rows: Rc::new(VecModel::default()),
+            transcript_lines: Rc::new(VecModel::default()),
+            transcript_shorts: Rc::new(VecModel::default()),
+            transcript_rows: RefCell::default(),
         }
     }
 }
@@ -1002,30 +1093,47 @@ pub fn set_changed<T>(held: T, next: T, same: fn(&T, &T) -> bool, set: impl FnOn
 /// clip it was made for, so a small trim after does not run off the copy.
 const ENHANCE_MARGIN: f64 = 1.0;
 
+/// What a project's card on the launch screen says that takes reading the
+/// project to know.
+#[derive(Clone, Copy, Debug)]
+struct ProjectFacts {
+    /// How long its timeline runs; None when it cannot be read.
+    seconds: Option<f64>,
+    /// What its folder holds; None when the folder cannot be read.
+    bytes: Option<u64>,
+}
+
 /// The window's state. See the module docs for what is whose.
 pub struct Studio {
     pub host: Host,
     pub prefs: Preferences,
     /// What each effect library is showing, indexed the way `SHELF_KINDS`
     /// is: 0 filters, 1 effects, 2 audio.
-    pub library: [LibraryView; 4],
+    pub library: [LibraryView; 5],
 
     // ── the edit ──
     pub session: Option<Session>,
-    /// A clone of the project a gesture is mutating. `project()` reads it
+    /// A copy of the document a gesture is changing. `doc()` reads it
     /// while it exists; a command replaces it.
-    pub echo: Option<Project>,
-    /// Stands in for a project when none is open, so every reader has
-    /// something to read.
-    empty: Project,
+    pub echo: Option<Doc>,
+    /// The session's document as of its last change, taken once per change
+    /// so every reader has it by reference; empty when nothing is open.
+    document: Document<Doc>,
     /// Unsaved changes, and the timer that writes them.
     dirty: bool,
     autosave: slint::Timer,
+    /// The user's saved template bundles, loaded at startup and after saves.
+    saved_templates: Vec<concat_host::templates::TemplateInfo>,
 
     // ── the bin ──
     pub media: crate::panes::media_bin::MediaBin,
     /// Decoded art by media id, and the ids a worker is decoding for.
     pub peaks: HashMap<String, Arc<Pyramid>>,
+    /// Each sound file's beats by media id, the ids being heard, and those
+    /// that could not be; see `studio::beats`.
+    pub beats: HashMap<String, Arc<concat_speech::beats::Beats>>,
+    pub beats_pending: HashSet<String>,
+    pub beats_failed: HashSet<String>,
     /// Filmstrips by media id: the picture, how many frames are in it, one
     /// frame's width and the strip's height, in the picture's own pixels.
     pub strips: HashMap<String, Strip>,
@@ -1041,11 +1149,11 @@ pub struct Studio {
     /// What the last art scan was for: the document's revision, the
     /// screen, and how much was pending. The scan runs when one of them
     /// changes and is a comparison on the pointer stream between.
-    art_stamp: Option<(u64, bool, usize, bool)>,
-    /// Media whose proxy has been seen to, this project: `proxy::ensure`
-    /// costs two stats of the file, and once is enough.
-    proxied: HashSet<String>,
+    art_stamp: Option<(u64, bool, usize)>,
     window_pending: HashSet<String>,
+    /// Cell strips that could not be decoded, so they are not asked for
+    /// again on every pointer event for as long as they are on screen.
+    window_failed: HashSet<String>,
     /// Envelopes, keyed by the things they are computed from. A move
     /// changes none of them, and a publish happens on every frame of one.
     waves: RefCell<HashMap<String, SharedString>>,
@@ -1055,13 +1163,11 @@ pub struct Studio {
     /// about a track that the document does not.
     pub lanes: crate::panes::timeline::TimelinePane,
     pub selection: Vec<String>,
+    /// The media bin had the last press: Ctrl+A selects its cards (#696).
+    pub media_focused: bool,
     pub playhead: f32,
     pub playing: bool,
     transport: slint::Timer,
-    /// The phone's lanes carrying on after a finger throws them, and the
-    /// beat that moves them while they do; see `panes::glide`.
-    coast: crate::panes::glide::Coast,
-    glide_beat: slint::Timer,
     /// The preview axis: the instant under the pointer while it crosses the
     /// lanes, which the monitor shows instead of the playhead's. None when
     /// the pointer is elsewhere, or the axis is off, or the cut is playing.
@@ -1070,6 +1176,10 @@ pub struct Studio {
     hover_hush: slint::Timer,
     /// One clip, held for Paste.
     pub clipboard: Vec<Held>,
+    /// The clip whose settings Copy Settings took, as it was then: what
+    /// Paste Settings gives other clips. Apart from the clipboard, so
+    /// copying settings never drops the clips copied.
+    pub settings_held: Option<Item>,
     /// The monitor: its frame, and the requests for the next.
     pub monitor: crate::panes::monitor::MonitorPane,
 
@@ -1077,6 +1187,12 @@ pub struct Studio {
     pub export: crate::panes::export::ExportPane,
     pub settings: crate::panes::settings::SettingsPane,
     pub relink: crate::panes::relink::RelinkPane,
+    /// The notice that part of the project cannot be shown, held back while
+    /// the relink dialog the same open raised is up; raised when it closes.
+    pub unread_pending: Option<String>,
+    /// The look for files lost while the project is open, while one runs
+    /// on a worker; see [`Studio::look_for_lost_media`].
+    lost_look: Option<project_files::LostLook>,
     /// What the confirmation sheet is asking about, while it is up.
     pub confirm: Option<Confirm>,
     /// The clip whose incoming transition is selected, while no clip is:
@@ -1084,6 +1200,18 @@ pub struct Studio {
     /// into. Read through [`Studio::selected_transition`], which holds it
     /// to an empty clip selection and a clip that still has one.
     pub transition_selected: Option<String>,
+    /// The monitor has the whole window, and the window the whole screen:
+    /// the full-screen preview. A fact of the sitting, not a preference -
+    /// the next launch opens on the panels. Read it through
+    /// [`Studio::preview_full`], which knows there is no monitor on the
+    /// launch screen.
+    pub preview_full: bool,
+    /// What the window was last told about it, and whether it already
+    /// covered the screen before the preview asked: a window its person
+    /// made full-screen stays so when the preview gives the screen back.
+    /// See `sync_full_screen` in lib.rs.
+    pub full_screen_shown: bool,
+    pub window_was_full: bool,
     pub open_menu: i32,
     pub menu_bar_token: i32,
     pub menu_target: Option<String>,
@@ -1102,10 +1230,10 @@ pub struct Studio {
     pub recents: Vec<projects::Recent>,
     pub posters: HashMap<String, slint::Image>,
     posters_pending: HashSet<String>,
-    /// How long each recent project's timeline runs, in seconds, read on
-    /// the poster's worker. A path here has been tried, poster and all,
-    /// and is not asked for again until its project is next closed.
-    lengths: HashMap<String, Option<f64>>,
+    /// What each recent project's card says of it, read on the poster's
+    /// worker. A path here has been tried, poster and all, and is not asked
+    /// for again until its project is next closed.
+    cards: HashMap<String, ProjectFacts>,
     pub project_name: String,
 
     // ── the workspace ──
@@ -1116,6 +1244,9 @@ pub struct Studio {
     pub dock_aside: Dock,
     /// Whether `dock` is the compact one.
     pub compact: bool,
+    /// Whether `dock` held the Text to speech pane when last looked at, so
+    /// a dock change can tell the pane taken out from one never put in.
+    pub speech_docked: bool,
     pub workspace: (f32, f32),
     pub divider_press: Option<(usize, f32, f32)>,
     pub gesture: Gesture,
@@ -1124,10 +1255,22 @@ pub struct Studio {
     /// Where the inspector should go, and a count that changes every time
     /// something is applied from the library; see `Editor.inspector-jump-token`.
     pub inspector_jump: (i32, &'static str, &'static str),
+    /// Bumped when a title is double-clicked on the stage: the inspector
+    /// opens its words for typing. See `Editor.words-edit-token`.
+    pub words_edit: i32,
+    /// The picture being cropped on the monitor, while one is: its grips
+    /// trim, a drag inside slides it under its frame, and the whole of
+    /// its source is outlined around it. It holds only while that clip is
+    /// the one thing selected; see [`Studio::cropping`].
+    pub crop_mode: Option<String>,
+    /// The shape the crop frame is held to while a picture is cropped, as
+    /// the monitor lists them; see [`CROP_SHAPES`](stage::CROP_SHAPES).
+    /// Free again each time crop mode is entered.
+    pub crop_shape: usize,
     /// Bumped when the library should show its Media page: a file the
     /// editor just made and put in the bin. See `Editor.media-jump-token`.
     pub media_jump: i32,
-    /// Bumped to turn the library to Text & Captions > Captions; see
+    /// Bumped to turn the library to the Captions page; see
     /// `Editor.captions-jump-token`.
     pub captions_jump: i32,
     /// A look being shown before it is laid down: the filter's id. It is
@@ -1136,6 +1279,9 @@ pub struct Studio {
     /// card is double-clicked or its plus pressed, which lays a filter
     /// layer at the playhead.
     audition: Option<String>,
+    /// The clips the Adjust panel's Compare is held on: the monitor draws
+    /// them without their grade. Empty while it is not held.
+    ungraded: Vec<String>,
     /// Counts every change to the document. What the flattened clip list
     /// below is keyed on, so a frame of an unchanged document reuses it.
     revision: u64,
@@ -1149,6 +1295,11 @@ pub struct Studio {
         u32,
         std::sync::Arc<Vec<concat_export::ExportClip>>,
     )>,
+    /// A run painting the titles the monitor is missing is under way; see
+    /// `Studio::paint_titles`.
+    titles_painting: bool,
+    /// The revision and size the painter last ran for.
+    titles_tried: Option<(u64, u32, u32)>,
     /// An inspector commit waiting to land: a knob being dragged commits
     /// on every move, and each commit was a command, an undo of the last,
     /// a rebuild of the mix and a full publish. The commit is held until
@@ -1202,6 +1353,10 @@ pub struct Studio {
     /// a change has been seen, the folder as it was at that sight: the
     /// catalogue is rebuilt only when two polls agree, so a package still
     /// being copied in is not loaded half-way.
+    /// The folder of copies the project open keeps of the effects it
+    /// uses (`concat_host::carried`), read into the catalogue beside the
+    /// library's; None with no project open.
+    carried: Option<std::path::PathBuf>,
     packages_seen: u64,
     packages_pending: Option<u64>,
     /// The last inspector commit: what it changed and when. A control that
@@ -1209,6 +1364,10 @@ pub struct Studio {
     /// step of its own; a commit that changes the same thing as the last
     /// one, within a moment of it, replaces it in the history instead.
     last_commit: Option<(String, std::time::Instant)>,
+    /// A control is being dragged with the pointer down (see
+    /// [`Studio::pointer_held`]): its commits are one step however long
+    /// they pause.
+    held: bool,
     /// Each title's painted block in frame pixels, by clip id, as of the
     /// last time the monitor asked for a frame. What the stage box for a
     /// text clip is drawn from; see `footprint`.
@@ -1219,6 +1378,8 @@ pub struct Studio {
     pub drop: Option<DropPlan>,
     pub project_sheet: crate::panes::project::ProjectPane,
     pub captions: crate::panes::captions::CaptionsPane,
+    /// The library's Transcript page.
+    pub transcript: crate::panes::transcript::TranscriptPane,
     pub speech: crate::panes::speech::SpeechPane,
     /// The library's Audio page: the user's own sounds.
     pub sounds: crate::panes::sounds::SoundsPane,
@@ -1229,9 +1390,17 @@ pub struct Studio {
     pub meters: crate::meters::MeterFeed,
     /// The voiceover take, while one runs.
     pub voiceover: crate::panes::voiceover::VoiceoverPane,
+    /// Who is signed in to the Hub, and the sheet that signs someone in.
+    pub account: crate::panes::account::AccountPane,
     /// Every speaker the voice engine offers, in its own order.
     /// The looks the Text page offers; see `presets`.
     pub text_presets: Vec<TextPreset>,
+    /// The pictures on the Text page's cards; see `text_shelf`.
+    text_shelf: text_shelf::TextShelf,
+    /// What the library lists; see `listed`.
+    listed: listed::Listed,
+    /// The Text tab's styles and shuffle.
+    look_panel: look_panel::LookPanel,
     /// The fonts in the app's own folder - imported from the Text
     /// inspector, or brought by a preset - as (family, file), read once at
     /// start and added to as files come in. Offered to every title; a
@@ -1272,6 +1441,16 @@ pub struct Studio {
     /// Media whose stabilization was turned on anew, so an analysis the
     /// app died in last time is tried again rather than skipped.
     stabilize_retry: HashSet<String>,
+    /// Cutout and stabilize analyses that failed, by the folder each
+    /// writes: not started again by themselves - offline, every edit
+    /// started the model's download again and said the same thing again -
+    /// until the person turns the feature on anew or the project opens
+    /// again. A changed subject or stretch is another folder, tried as new.
+    failed_analyses: HashSet<std::path::PathBuf>,
+    /// The mask the Mask section and the monitor work on, by id: see
+    /// `masks`. None, or an id the selected clip does not have, is its
+    /// first.
+    mask_focus: Option<String>,
     /// Voice isolation splitting a file, by the parts' folder: whether its
     /// model is still downloading, and how far it has got. One at a time,
     /// like the analyses.
@@ -1283,7 +1462,7 @@ pub struct Studio {
     voice_failed: HashSet<std::path::PathBuf>,
     /// The Speed graph's chosen points, by index, and the clip they are
     /// on: another clip selected chooses none.
-    speed_chosen: (String, Vec<usize>),
+    curve_selected: (String, Vec<usize>),
     /// The curve as it was when a drag of the chosen points began: each
     /// move is measured from it, so a point held at a limit does not drift.
     speed_grabbed: Option<Vec<model::SpeedPoint>>,
@@ -1303,15 +1482,13 @@ pub struct Studio {
     /// A preview being made, for the clip by this id: whether the model is
     /// still downloading, and how far along.
     enhance_previewing: Option<(String, bool, f32)>,
-    /// Clips whose Enhance section is ticked but that have no copy yet: the
-    /// tick only turns the section on, so it needs somewhere to live until
-    /// a run leaves a copy, whose link then holds it. The window's, not
-    /// the project's: a tick with nothing made is not worth an undo step.
-    enhance_ticked: HashSet<String>,
+    /// The clip and size a preview was last asked for, whatever came of
+    /// it: one that failed is not started over by itself.
+    enhance_tried: Option<(String, f32)>,
     /// Reverse writing a clip's backwards copy, by clip: how far along.
     reverse_jobs: HashMap<String, f32>,
-    /// A selection being rendered into one clip, with its own cancel flag.
-    merge_job: Option<MergeJob>,
+    /// The merge of the selection being rendered, if one is.
+    merging: Option<consolidate::Merging>,
     /// The smart stroke being read, by the same name, while one is.
     region_job: Option<String>,
     /// The last smart stroke as the stage drew it, kept on screen from the
@@ -1362,7 +1539,7 @@ impl MissingArt {
 
 /// One audio track's row in the Audio panel's list: the name the file gave
 /// it or its number, and its channel layout.
-fn audio_track_label(track: &model::AudioTrack, position: usize) -> String {
+fn audio_track_label(track: &model::SoundStream, position: usize) -> String {
     let name = if track.title.is_empty() {
         tf("studio.track", &[&(position + 1)])
     } else {
@@ -1376,20 +1553,21 @@ fn audio_track_label(track: &model::AudioTrack, position: usize) -> String {
     format!("{name} · {layout}")
 }
 
-fn kind_of(clip: &Clip) -> ClipKind {
-    match clip.kind {
-        model::ClipKind::Video => ClipKind::Video,
-        model::ClipKind::Audio => ClipKind::Audio,
-        model::ClipKind::Image => ClipKind::Image,
-        model::ClipKind::Text => ClipKind::Text,
-        model::ClipKind::Layer => {
-            layer_kind(clip.video_effects.first().map(|link| link.id.as_str()))
-        }
-        model::ClipKind::SoundLayer => ClipKind::SoundLayer,
-        model::ClipKind::Shape => ClipKind::Shape,
+/// What an item is to the lanes, the stage and the drag chip.
+fn kind_of(doc: &Doc, item: &Item) -> ClipKind {
+    match doc_view::kind(doc, item) {
+        Kind::Audio => ClipKind::Audio,
+        Kind::Image => ClipKind::Image,
+        Kind::Text => ClipKind::Text,
+        Kind::Layer => layer_kind(doc_view::package(item)),
+        Kind::SoundLayer => ClipKind::SoundLayer,
+        Kind::Shape => ClipKind::Shape,
         // Drawn as a layer is - a span over the lanes beneath it, named for
         // its package, with no picture of its own - in a colour of its own.
-        model::ClipKind::Transition => ClipKind::Transition,
+        Kind::Transition => ClipKind::Transition,
+        // What the window has no panel for is drawn as footage is: a span
+        // with a picture and a sound of its own.
+        Kind::Video | Kind::Other => ClipKind::Video,
     }
 }
 
@@ -1412,10 +1590,12 @@ fn layer_kind(package: Option<&str>) -> ClipKind {
     }
 }
 
-fn align_of(align: TextAlign) -> TextAlignment {
+/// How a title's lines sit, as the panels say it; centred for an
+/// alignment this build does not know.
+fn align_of(align: &TextAlign) -> TextAlignment {
     match align {
         TextAlign::Left => TextAlignment::Left,
-        TextAlign::Center => TextAlignment::Center,
+        TextAlign::Center | TextAlign::Unknown(_) => TextAlignment::Center,
         TextAlign::Right => TextAlignment::Right,
     }
 }
@@ -1430,15 +1610,20 @@ fn char_at(text: &str, byte: i32) -> usize {
 }
 
 /// A title as it is first placed: the embedded face, centred, white.
-fn new_title_style(prefs: &crate::prefs::Preferences) -> TextStyle {
+fn new_title_style(prefs: &crate::prefs::Preferences) -> Title {
     // The look a title was kept as, when one was (see
     // `Studio::use_title_style_for_new`); the bundled face otherwise.
-    let base = prefs.title_style.clone().unwrap_or_else(|| TextStyle {
-        font_family: "Hanken Grotesk".to_owned(),
-        font_weight: 600.0,
-        ..TextStyle::default()
-    });
-    TextStyle {
+    let base = prefs.title_look.as_ref().map_or_else(
+        || Title {
+            font_family: "Hanken Grotesk".to_owned(),
+            font_weight: 600.0,
+            ..Title::default()
+        },
+        crate::prefs::TitleLook::to_title,
+    );
+    // Words in the interface's language: runs count characters of the
+    // words they were made for, so none come with them.
+    Title {
         content: t("studio.newTitle"),
         runs: Vec::new(),
         ..base
@@ -1471,11 +1656,12 @@ fn bundled_card(id: &str) -> Option<slint::Image> {
 
 /// The card a package shows on a shelf: an author's own still from the
 /// package's folder, else the card drawn for it by its own shader, else the
-/// one it shipped with; read once and kept.
+/// one it shipped with, else the library's; read once and kept.
 fn package_art(
     package: &concat_effects::catalogue::Package,
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
 ) -> slint::Image {
     let id = package.id();
     look_art
@@ -1488,6 +1674,7 @@ fn package_art(
                 .and_then(|folder| image_at(&folder.join("preview.png")))
                 .or_else(|| image_at(card_paths.get(id)?))
                 .or_else(|| bundled_card(id))
+                .or_else(|| listed.picture(id))
                 .unwrap_or_default()
         })
         .clone()
@@ -1513,25 +1700,78 @@ fn is_lut(package: &concat_effects::catalogue::Package) -> bool {
 
 /// One kind's shelves for the inspector: the shelf labels, in catalogue
 /// order, and every package on them with the index of its shelf. Only the
-/// packages `keep` takes are shelved at all.
+/// packages `keep` takes are shelved at all. With them stands what the
+/// library lists for the shelf `at` and is not here, each in the place it
+/// has once it is.
 fn shelves(
+    at: Option<usize>,
     kind: PackageKind,
     view: &LibraryView,
     favourites: &[String],
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
     keep: impl Fn(&concat_effects::catalogue::Package) -> bool,
 ) -> (Vec<SharedString>, Vec<CatalogueEntryData>) {
     let mut groups: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     let query = view.query.trim().to_lowercase();
-    for package in Catalogue::builtin().of_kind(kind) {
-        let meta = &package.manifest.effect;
+    let mut away: Vec<_> = at.into_iter().flat_map(|at| listed.away(at)).collect();
+    // As the catalogue sorts its own. A manifest that gives no order is of
+    // order 0.
+    let order = |item: &concat_host::packs::Item| {
+        if item.order == i64::MAX {
+            0
+        } else {
+            item.order
+        }
+    };
+    away.sort_by(|(a, _), (b, _)| (order(a), &a.name).cmp(&(order(b), &b.name)));
+    let mut away = away.into_iter().peekable();
+    let mut packages = Catalogue::builtin()
+        .of_kind(kind)
         // The colour panel's own package: every picture clip can carry it,
         // and it has a tab, not a shelf.
-        if meta.id == ADJUST_ID || !keep(package) {
+        .filter(|package| package.id() != ADJUST_ID && keep(package))
+        .peekable();
+    loop {
+        let next = away.next_if(|(item, _)| {
+            packages.peek().is_none_or(|package| {
+                let meta = &package.manifest.effect;
+                (order(item), &item.name) < (i64::from(meta.order), &meta.name)
+            })
+        });
+        if let Some((item, state)) = next {
+            let group = shelf_of(&mut groups, &item.category);
+            let starred = favourites.contains(&item.id);
+            let shown = if view.favourites {
+                starred
+            } else if !query.is_empty() {
+                listed::finds(item, &query)
+            } else if !view.category.is_empty() {
+                item.category.eq_ignore_ascii_case(&view.category)
+                    || view.category.eq_ignore_ascii_case("All")
+            } else {
+                view.group < 0 || group as i32 == view.group
+            };
+            if shown {
+                entries.push(CatalogueEntryData {
+                    id: item.id.as_str().into(),
+                    name: item.name.as_str().into(),
+                    category: item.category.as_str().into(),
+                    group: group as i32,
+                    favourite: starred,
+                    art: listed.picture(&item.id).unwrap_or_default(),
+                    state,
+                    ..Default::default()
+                });
+            }
             continue;
         }
+        let Some(package) = packages.next() else {
+            break;
+        };
+        let meta = &package.manifest.effect;
         let category = if meta.category.is_empty() {
             "Other".to_owned()
         } else {
@@ -1539,13 +1779,7 @@ fn shelves(
         };
         // Shelf and package names come from the manifests in English and
         // are looked up like any other string, so a locale can carry them.
-        let group = match groups.iter().position(|held| *held == category) {
-            Some(index) => index,
-            None => {
-                groups.push(category.clone());
-                groups.len() - 1
-            }
-        };
+        let group = shelf_of(&mut groups, &category);
         // The shelves are built from every package and only the entries are
         // narrowed: a strip that lost a segment because a search matched
         // nothing on it would move under the pointer as you typed.
@@ -1569,7 +1803,7 @@ fn shelves(
         if !shown {
             continue;
         }
-        let art = package_art(package, look_art, card_paths);
+        let art = package_art(package, look_art, card_paths, listed);
         entries.push(CatalogueEntryData {
             id: meta.id.as_str().into(),
             name: name.into(),
@@ -1578,12 +1812,29 @@ fn shelves(
             description: description.into(),
             favourite: starred,
             art,
+            state: crate::ui::CardState::Here,
         });
     }
     (
         groups.into_iter().map(SharedString::from).collect(),
         entries,
     )
+}
+
+/// The index of the shelf `category` among `groups`, added when it is new.
+fn shelf_of(groups: &mut Vec<String>, category: &str) -> usize {
+    let category = if category.is_empty() {
+        "Other"
+    } else {
+        category
+    };
+    groups
+        .iter()
+        .position(|held| held == category)
+        .unwrap_or_else(|| {
+            groups.push(category.to_owned());
+            groups.len() - 1
+        })
 }
 
 /// How a manifest's unit is read out. Anything the inspector has no words
@@ -1631,11 +1882,11 @@ fn commit_key(commands: &[Command]) -> String {
                 if patch.opacity.is_some() {
                     fields.push("opacity");
                 }
-                if patch.text.is_some() {
-                    fields.push("text");
+                if patch.title.is_some() {
+                    fields.push("title");
                 }
-                if patch.video_effects.is_some() {
-                    fields.push("video_effects");
+                if patch.effects.is_some() {
+                    fields.push("effects");
                 }
                 if patch.filters.is_some() {
                     fields.push("filters");
@@ -1653,21 +1904,16 @@ fn commit_key(commands: &[Command]) -> String {
 
 /// The field a keyable property is set through - the inverse of
 /// `Studio::key_property_of`, for handing a row back to the panel.
-fn key_field_of(property: model::KeyProperty) -> ClipField {
+fn key_field_of(property: KeyProperty) -> ClipField {
     match property {
-        model::KeyProperty::Scale => ClipField::Scale,
-        model::KeyProperty::OffsetX => ClipField::OffsetX,
-        model::KeyProperty::OffsetY => ClipField::OffsetY,
-        model::KeyProperty::Rotation => ClipField::Rotation,
-        model::KeyProperty::Opacity => ClipField::Opacity,
-        model::KeyProperty::Volume => ClipField::Volume,
-        model::KeyProperty::MaskX => ClipField::MaskX,
-        model::KeyProperty::MaskY => ClipField::MaskY,
-        model::KeyProperty::MaskWidth => ClipField::MaskWidth,
-        model::KeyProperty::MaskHeight => ClipField::MaskHeight,
-        model::KeyProperty::MaskRotation => ClipField::MaskRotation,
-        model::KeyProperty::MaskRoundness => ClipField::MaskRoundness,
-        model::KeyProperty::MaskFeather => ClipField::MaskFeather,
+        KeyProperty::Scale => ClipField::Scale,
+        KeyProperty::OffsetX => ClipField::OffsetX,
+        KeyProperty::OffsetY => ClipField::OffsetY,
+        KeyProperty::Rotation => ClipField::Rotation,
+        KeyProperty::StretchX => ClipField::StretchX,
+        KeyProperty::StretchY => ClipField::StretchY,
+        KeyProperty::Opacity => ClipField::Opacity,
+        KeyProperty::Volume => ClipField::Volume,
     }
 }
 
@@ -1676,6 +1922,7 @@ fn key_field_of(property: model::KeyProperty) -> ClipField {
 struct ShelfStamp {
     catalogue: usize,
     cards: u64,
+    listed: u64,
     lang: String,
     views: Vec<(String, i32, bool, String)>,
     favourites: Vec<String>,
@@ -1687,20 +1934,21 @@ const ADJUST_ID: &str = "concat.adjust";
 /// The kinds the colour panel grades: a picture, and a layer, which grades
 /// everything beneath it - an adjustment layer is a layer whose chain
 /// starts with the panel's own package.
-fn graded(kind: model::ClipKind) -> bool {
-    kind.is_visual() || kind == model::ClipKind::Layer
+fn graded(kind: Kind) -> bool {
+    kind.is_visual() || kind == Kind::Layer
 }
 
 /// What a clip is to the inspector: the clips of a batch share one only
 /// when they share this. See [`Studio::edit_targets`].
-fn inspector_family(kind: model::ClipKind) -> u8 {
+fn inspector_family(kind: Kind) -> u8 {
     match kind {
-        model::ClipKind::Text => 0,
-        model::ClipKind::Video | model::ClipKind::Image => 1,
-        model::ClipKind::Shape => 2,
-        model::ClipKind::Layer => 3,
-        model::ClipKind::Audio | model::ClipKind::SoundLayer => 4,
-        model::ClipKind::Transition => 5,
+        Kind::Text => 0,
+        Kind::Video | Kind::Image => 1,
+        Kind::Shape => 2,
+        Kind::Layer => 3,
+        Kind::Audio | Kind::SoundLayer => 4,
+        Kind::Transition => 5,
+        Kind::Other => 6,
     }
 }
 
@@ -1708,56 +1956,30 @@ fn inspector_family(kind: model::ClipKind) -> u8 {
 /// package at the same turn of it, so the second blur of the clip shown is
 /// the second blur of each other clip of a batch. None when that clip has
 /// no such link, and the edit passes it by.
-fn peer_link(chain: &[AppliedFilter], index: usize, peer: &[AppliedFilter]) -> Option<usize> {
-    let id = &chain.get(index)?.id;
+fn peer_link(chain: &[&Effect], index: usize, peer: &[&Effect]) -> Option<usize> {
+    let package = &chain.get(index)?.package;
     let turn = chain[..index]
         .iter()
-        .filter(|entry| &entry.id == id)
+        .filter(|entry| &entry.package == package)
         .count();
     peer.iter()
         .enumerate()
-        .filter(|(_, entry)| &entry.id == id)
+        .filter(|(_, entry)| &entry.package == package)
         .nth(turn)
         .map(|(at, _)| at)
 }
 
-/// The ease a key put on at `at` inherits: that of whichever key it joins
-/// behind, so laying a run of keys down does not alternate between shapes.
-/// The first key on a parameter has nothing to inherit and gets the
-/// straight line.
-fn ease_before(keys: &[model::ParamKey], at: f64) -> model::KeyEase {
-    keys.iter()
-        .rev()
-        .find(|key| key.at < at)
-        .map_or(model::KeyEase::LINEAR, |key| key.ease)
-}
-
-/// The playhead's place in `clip`, `0..=1`, held to its ends: where a keyed
-/// property is shown and written from. `Studio::key_point` is the same
-/// without the clamp, for the diamonds, which must not land a key on an end
-/// nobody aimed at.
-fn place_in(clip: &Clip, playhead: f32) -> f64 {
-    if clip.duration <= 0.0 {
-        return 0.0;
-    }
-    ((f64::from(playhead) - clip.start) / clip.duration).clamp(0.0, 1.0)
-}
-
-/// What a keyable property is worth on screen: its constant, or once it
-/// carries keys, its ride's value at `at`.
-fn shown(clip: &Clip, property: model::KeyProperty, at: f64) -> f64 {
-    if clip.is_keyed(property) {
-        clip.value_at(property, at)
-    } else {
-        clip.constant(property)
-    }
+/// What a keyable property is worth on screen at a content tick: its
+/// value, or once it carries keys, what they make there.
+fn shown(clip: &Item, property: KeyProperty, at: Tick) -> f64 {
+    doc_view::value_at(doc_view::animated(clip, property), at)
 }
 
 /// A keyable property's value in the knob's units: the model's, except
 /// the level, which the knob shows in decibels and the clip holds as gain.
-fn knob_value(property: model::KeyProperty, value: f64) -> f64 {
+fn knob_value(property: KeyProperty, value: f64) -> f64 {
     match property {
-        model::KeyProperty::Volume => {
+        KeyProperty::Volume => {
             if value <= 0.001 {
                 -60.0
             } else {
@@ -1769,9 +1991,9 @@ fn knob_value(property: model::KeyProperty, value: f64) -> f64 {
 }
 
 /// The reverse of [`knob_value`]: a knob's number as the model holds it.
-fn model_value(property: model::KeyProperty, knob: f64) -> f64 {
+fn model_value(property: KeyProperty, knob: f64) -> f64 {
     match property {
-        model::KeyProperty::Volume => {
+        KeyProperty::Volume => {
             if knob <= -60.0 {
                 0.0
             } else {
@@ -1784,28 +2006,25 @@ fn model_value(property: model::KeyProperty, knob: f64) -> f64 {
 
 /// The range a keyable knob runs over, in the knob's units: what the
 /// curve view's height spans. The same numbers as the inspector's rows.
-fn knob_range(property: model::KeyProperty) -> (f64, f64) {
+fn knob_range(property: KeyProperty) -> (f64, f64) {
     match property {
-        model::KeyProperty::Scale => (0.05, 8.0),
-        model::KeyProperty::OffsetX | model::KeyProperty::OffsetY => (-1.0, 1.0),
-        model::KeyProperty::Rotation => (-180.0, 180.0),
-        model::KeyProperty::Opacity => (0.0, 1.0),
-        model::KeyProperty::Volume => (-60.0, 24.0),
-        model::KeyProperty::MaskX | model::KeyProperty::MaskY => (-1.0, 1.0),
-        model::KeyProperty::MaskWidth | model::KeyProperty::MaskHeight => (0.01, 4.0),
-        model::KeyProperty::MaskRotation => (-180.0, 180.0),
-        model::KeyProperty::MaskRoundness | model::KeyProperty::MaskFeather => (0.0, 1.0),
+        KeyProperty::Scale => (0.05, 8.0),
+        KeyProperty::OffsetX | KeyProperty::OffsetY => (-1.0, 1.0),
+        KeyProperty::Rotation => (-180.0, 180.0),
+        KeyProperty::StretchX | KeyProperty::StretchY => (0.1, 4.0),
+        KeyProperty::Opacity => (0.0, 1.0),
+        KeyProperty::Volume => (-60.0, 24.0),
     }
 }
 
 /// The keyable property a batch edits relative to the first clip, for the
 /// fields that place a picture; None for every field a batch sets outright.
-fn relative_property(field: ClipField) -> Option<model::KeyProperty> {
+fn relative_property(field: ClipField) -> Option<KeyProperty> {
     match field {
-        ClipField::OffsetX => Some(model::KeyProperty::OffsetX),
-        ClipField::OffsetY => Some(model::KeyProperty::OffsetY),
-        ClipField::Rotation => Some(model::KeyProperty::Rotation),
-        ClipField::Scale => Some(model::KeyProperty::Scale),
+        ClipField::OffsetX => Some(KeyProperty::OffsetX),
+        ClipField::OffsetY => Some(KeyProperty::OffsetY),
+        ClipField::Rotation => Some(KeyProperty::Rotation),
+        ClipField::Scale => Some(KeyProperty::Scale),
         _ => None,
     }
 }
@@ -1825,178 +2044,477 @@ fn batch_value(field: ClipField, value: f64, reference: f64, current: f64) -> f6
     }
 }
 
-/// Writes a keyable property the way the person means it: the constant
-/// while the property has no keys, and once it rides, the key at `at` -
-/// put on if there was none, with the ease of the key behind it. The engine
-/// stops reading the constant the moment a property is keyed, so a knob or
-/// a stage drag that wrote it would change nothing on screen.
-fn write_keyable(clip: &mut Clip, property: model::KeyProperty, value: f64, at: f64) {
-    if clip.is_keyed(property) {
-        let ease = clip
-            .keys_on(property)
-            .rfind(|key| key.at < at)
-            .map_or(model::KeyEase::LINEAR, |key| key.ease);
-        clip.set_key(property, at, value, ease);
-        return;
+/// Writes a keyable property the way the person means it: the value while
+/// the property has no keys, and once it rides, the key at the content
+/// tick `at` - put on if there is none there, with the ease of the key
+/// behind it. A number that rides is drawn from its keys alone, so a knob
+/// or a stage drag that wrote its value would change nothing on screen.
+fn write_keyable(clip: &mut Item, property: KeyProperty, value: f64, at: Tick) {
+    doc_view::write_at(doc_view::animated_mut(clip, property), value, at);
+}
+
+thread_local! {
+    /// How the person asked for the edits being applied, when whoever is
+    /// applying them knows; see [`Asked`].
+    static ASKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`Asked::told`] leaves in place of a way of asking: the caller has
+/// written the line itself.
+const TOLD: &str = "";
+
+/// How the person asked for the edits applied while this is held - a
+/// shortcut, a menu row - so the log's line for an edit says what happened
+/// and how it was asked for in one: `edit: Split at 12.40 s (shortcut)`.
+/// The first to say wins: a key that goes through the menu's handler is a
+/// shortcut, not a menu row.
+pub(crate) struct Asked(Option<&'static str>);
+
+impl Asked {
+    /// Until this is dropped, edits were asked for by `how`.
+    pub(crate) fn by(how: &'static str) -> Asked {
+        let before = ASKED.get();
+        if before.is_none() {
+            ASKED.set(Some(how));
+        }
+        Asked(before)
     }
-    match property {
-        model::KeyProperty::Scale => clip.scale = value,
-        model::KeyProperty::OffsetX => clip.offset_x = value,
-        model::KeyProperty::OffsetY => clip.offset_y = value,
-        model::KeyProperty::Rotation => clip.rotation = value,
-        model::KeyProperty::Opacity => clip.opacity = value,
-        model::KeyProperty::Volume => clip.volume = value,
-        // The mask's numbers are the mask's; a number turned on a clip
-        // with none puts one on, the shape a new one starts as.
-        mask => clip
-            .mask
-            .get_or_insert_with(model::ClipMask::default)
-            .set(mask, value),
+
+    /// Until this is dropped, the caller says what happened in a line of
+    /// its own - "captions: placed 120 captions" - and the edits behind it
+    /// are detail.
+    pub(crate) fn told() -> Asked {
+        Asked(ASKED.replace(Some(TOLD)))
+    }
+
+    /// `line`, written at the level and with the ending the way of asking
+    /// gives it.
+    pub(crate) fn log(line: std::fmt::Arguments<'_>) {
+        match ASKED.get() {
+            Some(TOLD) => log::debug!("{line}"),
+            Some(how) => log::info!("{line} ({how})"),
+            None => log::info!("{line}"),
+        }
     }
 }
 
-/// A command as the activity trail names it: its kind, and for a batch
-/// the kinds inside it. Never its contents - a patch carries a title's
-/// words - which is what keeps a line a line.
-fn command_name(command: &Command) -> String {
-    if let Command::Batch { commands } = command {
-        let inside: Vec<String> = commands.iter().map(command_name).collect();
-        return format!("Batch[{}]", inside.join(", "));
+impl Drop for Asked {
+    fn drop(&mut self) {
+        ASKED.set(self.0);
     }
-    let text = format!("{command:?}");
-    text.chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
-        .collect()
 }
 
-/// The commands that turn `before` into `after`, clip `id` as the echo
-/// left it against the document's: a transform, a cutout, a
-/// stabilization, a speed, the
-/// keys, and one patch for everything else that differs. Empty when
-/// nothing does.
-fn clip_commands(id: &str, before: &Clip, after: &Clip, magnetic: bool) -> Vec<Command> {
+/// `count` clips, as a person says it.
+fn clips_of(count: usize) -> String {
+    if count == 1 {
+        "1 clip".to_owned()
+    } else {
+        format!("{count} clips")
+    }
+}
+
+/// A file's own name out of its path, which is all a line needs of it.
+pub(crate) fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// A command's name as the log has it: the verb the interface uses, in
+/// English whatever language the interface is in. A table rather than the
+/// enum's own name, so a line reads `Split`, not `SplitClips`.
+fn command_kind(command: &Command) -> &'static str {
+    match command {
+        Command::AddMedia { .. } => "Import media",
+        Command::RemoveMedia { .. } => "Remove media",
+        Command::AddMediaUnder { .. } => "Import folder",
+        Command::AddFolder { .. } => "New folder",
+        Command::RenameFolder { .. } => "Rename folder",
+        Command::RemoveFolder { .. } => "Delete folder",
+        Command::MoveToFolder { .. } => "Move to folder",
+        Command::SetMediaPlaceholder { .. } => "Set media as a template slot",
+        Command::FillSlot { .. } => "Fill template slot",
+        Command::Batch { .. } => "Several edits",
+        Command::AddClip { .. }
+        | Command::AddClipAtFirstFree { .. }
+        | Command::AddClipsInSequence { .. } => "Add to timeline",
+        Command::AddTextClip { .. } => "Add text",
+        Command::AddShapeClip { .. } => "Add shape",
+        Command::AddLayerClip { sound: true, .. } => "Add audio effect layer",
+        Command::AddLayerClip { .. } => "Add effect layer",
+        Command::AddTransitionClip { .. } => "Add transition",
+        Command::SetClipSpeedCurve { curve: Some(_), .. } => "Speed ramp",
+        Command::SetClipSpeedCurve { .. } => "Remove speed ramp",
+        Command::SetClipKey { .. } | Command::SetEffectKey { .. } | Command::SetMaskKey { .. } => {
+            "Set keyframe"
+        }
+        Command::ClearClipKey { .. }
+        | Command::ClearEffectKey { .. }
+        | Command::ClearMaskKey { .. } => "Remove keyframe",
+        Command::ClearClipKeys { .. }
+        | Command::ClearEffectKeys { .. }
+        | Command::ClearMaskKeys { .. } => "Remove keyframes",
+        Command::SetClipCutout {
+            cutout: Some(_), ..
+        } => "Remove background",
+        Command::SetClipCutout { .. } => "Remove background off",
+        Command::SetClipStabilize {
+            stabilize: Some(_), ..
+        } => "Stabilize",
+        Command::SetClipStabilize { .. } => "Stabilize off",
+        Command::SetClipVoice { voice: Some(_), .. } => "Voice isolation",
+        Command::SetClipVoice { .. } => "Voice isolation off",
+        Command::AddCutoutStroke { .. } => "Smart brush stroke",
+        Command::MoveClips { .. } => "Move",
+        Command::MoveClipsToNewTrack { .. } => "Move to a new lane",
+        Command::TrimClip { .. } => "Trim",
+        Command::SplitClips { .. } => "Split",
+        Command::DuplicateClips { .. } => "Duplicate",
+        Command::ReplaceClipMedia { .. } => "Replace clip's file",
+        Command::SetClipEnhanced { on: true, .. } => "Enhance on",
+        Command::SetClipEnhanced { .. } => "Enhance off",
+        Command::FreezeFrame { .. } => "Freeze frame",
+        Command::MergeClips { .. } => "Merge",
+        Command::ConsolidateClips { .. } => "Merge into one clip",
+        Command::RemoveClips { ripple: true, .. } => "Ripple delete",
+        Command::RemoveClips { .. } => "Delete",
+        Command::CutOut { .. } => "Cut out",
+        Command::UpdateClip { .. } => "Change clip",
+        Command::StyleTextRange { .. } => "Style text",
+        Command::ClearTextStyles { .. } => "Clear text styles",
+        Command::SetClipSpeed { .. } => "Speed",
+        Command::SetClipTransform { .. } => "Transform",
+        Command::FrameClip {
+            framing: Framing::Fit,
+            ..
+        } => "Fit to frame",
+        Command::FrameClip { .. } => "Fill frame",
+        Command::DetachAudio { .. } => "Detach audio",
+        Command::ReattachAudio { .. } => "Reattach audio",
+        Command::AddTrack { .. } => "Add track",
+        Command::RemoveTrack { .. } => "Delete track",
+        Command::SetTrackFlag {
+            flag: LaneFlag::Visible,
+            value,
+            ..
+        } => {
+            if *value {
+                "Show track"
+            } else {
+                "Hide track"
+            }
+        }
+        Command::SetTrackFlag { value, .. } => {
+            if *value {
+                "Mute track"
+            } else {
+                "Unmute track"
+            }
+        }
+        Command::PlaceCaptions { .. } => "Add captions",
+        Command::EditCaptions { .. } => "Edit captions",
+        Command::SetCaptionLook { look: Some(_), .. } => "Caption style",
+        Command::SetCaptionLook { look: None, .. } => "Captions to titles",
+        Command::SetCover { cover: Some(_) } => "Set cover",
+        Command::SetCover { cover: None } => "Cover from the edit",
+        Command::LayPieces { .. } => "Lay out in pieces",
+        Command::AddTimeline => "New timeline",
+        Command::ExcerptTimeline { .. } => "Copy to a new timeline",
+        Command::RemoveTimeline { .. } => "Delete timeline",
+        Command::SetTimelineVideo { .. } => "Project settings",
+        Command::SetTimelineBackground { .. } => "Canvas background",
+        Command::SetTimelineLinkage { on: true, .. } => "Linkage on",
+        Command::SetTimelineLinkage { .. } => "Linkage off",
+        Command::RenameTimeline { .. } => "Rename timeline",
+        Command::SelectTimeline { .. } => "Switch timeline",
+        Command::MoveTimeline { .. } => "Reorder timelines",
+        Command::AddFont { .. } => "Add font",
+        Command::RemoveFont { .. } => "Remove font",
+        Command::UpdateMediaPath { .. } => "Relink media",
+        Command::SetMediaColorRange { .. } => "Colour range",
+        Command::SetMediaBeats { marks: None, .. } => "Beats off",
+        Command::SetMediaBeats { .. } => "Beats",
+    }
+}
+
+/// What a patch changes about a clip, by name. Never to what: a patch
+/// carries a title's words and a clip's name.
+fn patch_words(patch: &ItemPatch) -> String {
+    let changed = [
+        (patch.name.is_some(), "name"),
+        (patch.volume.is_some(), "volume"),
+        (patch.fade_in.is_some() || patch.fade_out.is_some(), "fade"),
+        (patch.opacity.is_some(), "opacity"),
+        (patch.keep_pitch.is_some(), "keep pitch"),
+        (patch.muted.is_some(), "mute"),
+        (patch.flip_h.is_some() || patch.flip_v.is_some(), "flip"),
+        (patch.blend.is_some(), "blend mode"),
+        (patch.crop.is_some(), "crop"),
+        (patch.masks.is_some(), "masks"),
+        (patch.motion.is_some(), "animation"),
+        (patch.filters.is_some(), "audio effects"),
+        (patch.effects.is_some(), "effects"),
+        (patch.cut_in.is_some(), "transition"),
+        (patch.title.is_some(), "text"),
+        (patch.shape.is_some(), "shape"),
+        (patch.stream.is_some(), "audio track"),
+        (patch.background.is_some(), "background"),
+    ];
+    let names: Vec<&str> = changed
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect();
+    if names.is_empty() {
+        "nothing".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// A command as the activity trail says it: its name and the numbers that
+/// place it - where, how many, how much - and for a batch the kinds inside
+/// it, counted. Never its words: a title's text, a clip's or a timeline's
+/// name stay out of the log.
+fn command_words(command: &Command) -> String {
+    let kind = command_kind(command);
+    let secs = |at: &Tick| doc_view::secs(*at);
+    match command {
+        Command::Batch { commands } => match commands.as_slice() {
+            [] => "Nothing".to_owned(),
+            [only] => command_words(only),
+            _ => {
+                // The kinds in the order they first come, each with how
+                // many: a hundred captions are one "Add text ×100".
+                let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+                for inner in commands {
+                    let name = command_kind(inner);
+                    match kinds.iter_mut().find(|(known, _)| *known == name) {
+                        Some((_, count)) => *count += 1,
+                        None => kinds.push((name, 1)),
+                    }
+                }
+                let more = kinds.len().saturating_sub(4);
+                let mut words: Vec<String> = kinds
+                    .into_iter()
+                    .take(4)
+                    .map(|(name, count)| {
+                        if count == 1 {
+                            name.to_owned()
+                        } else {
+                            format!("{name} ×{count}")
+                        }
+                    })
+                    .collect();
+                if more > 0 {
+                    words.push(format!("{more} more kinds"));
+                }
+                words.join(", ")
+            }
+        },
+        Command::AddMedia { media: file } | Command::FillSlot { file, .. } => {
+            format!("{kind} {}", file_name_of(&file.path))
+        }
+        Command::AddClip { start, ripple, .. } => {
+            let how = if *ripple {
+                ", pushing what follows"
+            } else {
+                ""
+            };
+            format!("{kind} at {:.2} s{how}", secs(start))
+        }
+        Command::AddClipAtFirstFree { start, .. }
+        | Command::AddTextClip { start, .. }
+        | Command::AddShapeClip { start, .. } => format!("{kind} at {:.2} s", secs(start)),
+        Command::AddClipsInSequence { media, start, .. } => {
+            format!("{kind} {} at {:.2} s", clips_of(media.len()), secs(start))
+        }
+        Command::AddLayerClip { start, package, .. }
+        | Command::AddTransitionClip { start, package, .. } => {
+            format!("{kind} {package} at {:.2} s", secs(start))
+        }
+        Command::SetClipSpeedCurve {
+            curve: Some(points),
+            ..
+        } => format!("{kind} with {} points", points.len()),
+        // A key's place is on its clip's own content time.
+        Command::SetClipKey { at, .. }
+        | Command::SetEffectKey { at, .. }
+        | Command::SetMaskKey { at, .. }
+        | Command::ClearClipKey { at, .. }
+        | Command::ClearEffectKey { at, .. }
+        | Command::ClearMaskKey { at, .. } => {
+            format!("{kind} {:.2} s into the clip's content", secs(at))
+        }
+        Command::MoveClips { moves } | Command::MoveClipsToNewTrack { moves, .. } => {
+            format!("{kind} {}", clips_of(moves.len()))
+        }
+        Command::TrimClip {
+            edge,
+            delta,
+            ripple,
+            ..
+        } => {
+            let edge = match edge {
+                TrimEdge::Head => "start",
+                TrimEdge::Tail => "end",
+            };
+            let how = if *ripple { ", rippling" } else { "" };
+            format!(
+                "{kind} a clip's {edge} by {:+.2} s{how}",
+                doc_view::dur_secs(*delta)
+            )
+        }
+        Command::SplitClips { items, at } => {
+            if items.len() == 1 {
+                format!("{kind} at {:.2} s", secs(at))
+            } else {
+                format!("{kind} {} at {:.2} s", clips_of(items.len()), secs(at))
+            }
+        }
+        Command::ReplaceClipMedia { file, .. } | Command::ConsolidateClips { file, .. } => {
+            format!("{kind}, now {}", file_name_of(&file.path))
+        }
+        Command::FreezeFrame { at, .. } => format!("{kind} at {:.2} s", secs(at)),
+        Command::MergeClips { items }
+        | Command::RemoveClips { items, .. }
+        | Command::DuplicateClips { items } => {
+            format!("{kind} {}", clips_of(items.len()))
+        }
+        Command::CutOut { items, spans } => {
+            format!(
+                "{kind} {} stretches of {}",
+                spans.len(),
+                clips_of(items.len())
+            )
+        }
+        Command::UpdateClip { patch, .. } => format!("{kind}: {}", patch_words(patch)),
+        Command::SetClipSpeed { speed, .. } => format!("{kind} {:.2}x", speed.display()),
+        Command::SetTimelineVideo { frame, .. } => format!(
+            "{kind} {}x{} {:.3} fps",
+            frame.width,
+            frame.height,
+            frame.rate.display_per_second()
+        ),
+        Command::AddFont { path, .. } => format!("{kind} {}", file_name_of(path)),
+        Command::RemoveFont { family } => format!("{kind} {family}"),
+        Command::UpdateMediaPath { path, .. } => {
+            format!("{kind} to {}", file_name_of(path))
+        }
+        _ => kind.to_owned(),
+    }
+}
+
+/// The commands that turn `before` into `after`, the item under `item` as
+/// the echo left it against the document's: a transform, a cutout, a
+/// stabilization, a voice mix, a speed, the keys, and one patch for
+/// everything else that differs. Empty when nothing does. A speed change
+/// on a magnetic timeline moves the lane behind the clip with its end.
+fn clip_edit_commands(item: ItemId, before: &Item, after: &Item, magnetic: bool) -> Vec<Command> {
     let mut commands = Vec::new();
-    if after.scale != before.scale
-        || after.offset_x != before.offset_x
-        || after.offset_y != before.offset_y
-        || after.rotation != before.rotation
-        || after.stretch_x != before.stretch_x
-        || after.stretch_y != before.stretch_y
+    let (was, now) = (&before.picture, &after.picture);
+    if now.scale.value != was.scale.value
+        || now.offset_x.value != was.offset_x.value
+        || now.offset_y.value != was.offset_y.value
+        || now.rotation.value != was.rotation.value
+        || now.stretch_x.value != was.stretch_x.value
+        || now.stretch_y.value != was.stretch_y.value
     {
         commands.push(Command::SetClipTransform {
-            clip_id: id.to_owned(),
-            scale: Some(after.scale),
-            offset_x: Some(after.offset_x),
-            offset_y: Some(after.offset_y),
-            rotation: Some(after.rotation),
-            stretch_x: Some(after.stretch_x),
-            stretch_y: Some(after.stretch_y),
+            item,
+            scale: Some(now.scale.value),
+            offset_x: Some(now.offset_x.value),
+            offset_y: Some(now.offset_y.value),
+            rotation: Some(now.rotation.value),
+            stretch_x: Some(now.stretch_x.value),
+            stretch_y: Some(now.stretch_y.value),
         });
     }
-    if after.cutout != before.cutout {
+    if now.cutout != was.cutout {
         commands.push(Command::SetClipCutout {
-            clip_id: id.to_owned(),
-            cutout: after.cutout.clone(),
+            item,
+            cutout: now.cutout.clone(),
         });
     }
-    if after.stabilize != before.stabilize {
+    if now.stabilize != was.stabilize {
         commands.push(Command::SetClipStabilize {
-            clip_id: id.to_owned(),
-            stabilize: after.stabilize,
+            item,
+            stabilize: now.stabilize.clone(),
         });
     }
-    // Without this the inspector's Voice isolation wrote the echo and the
-    // commit dropped it: the way chosen sprang back to Everything.
-    if after.voice != before.voice {
+    // The inspector's Voice isolation is written to the echo like the
+    // rest, and lands as a command of its own.
+    if after.sound.voice != before.sound.voice {
         commands.push(Command::SetClipVoice {
-            clip_id: id.to_owned(),
-            voice: after.voice,
+            item,
+            voice: after.sound.voice.clone(),
         });
     }
-    if after.speed_curve != before.speed_curve {
-        // A curve, changed or new, is one command; a curve taken away is
-        // the constant rate the echo left, which SetClipSpeed sets and
-        // which ends the curve.
-        commands.push(match &after.speed_curve {
-            Some(_) => Command::SetClipSpeedCurve {
-                clip_id: id.to_owned(),
-                ripple: magnetic,
-                curve: after.speed_curve.clone(),
-            },
-            None => Command::SetClipSpeed {
-                clip_id: id.to_owned(),
-                ripple: magnetic,
-                speed: after.speed,
-            },
-        });
-    } else if after.speed != before.speed {
-        commands.push(Command::SetClipSpeed {
-            clip_id: id.to_owned(),
-            ripple: magnetic,
-            speed: after.speed,
-        });
-    }
-    let mut patch = ClipPatch::default();
+    // A curve the person shaped lands as the curve, which brings the pace
+    // and the length with it; a constant pace that moved lands as the
+    // pace, and so does taking a curve away, at the pace it averaged.
+    commands.extend(chains::speed_commands(item, before, after, magnetic));
+    let mut patch = ItemPatch::default();
     if after.name != before.name {
         patch.name = Some(after.name.clone());
     }
-    if after.volume != before.volume {
-        patch.volume = Some(after.volume);
+    if after.sound.volume.value != before.sound.volume.value {
+        patch.volume = Some(after.sound.volume.value);
     }
-    if after.fade_in != before.fade_in {
-        patch.fade_in = Some(after.fade_in);
+    if after.sound.fade_in != before.sound.fade_in {
+        patch.fade_in = Some(after.sound.fade_in);
     }
-    if after.fade_out != before.fade_out {
-        patch.fade_out = Some(after.fade_out);
+    if after.sound.fade_out != before.sound.fade_out {
+        patch.fade_out = Some(after.sound.fade_out);
     }
-    if after.opacity != before.opacity {
-        patch.opacity = Some(after.opacity);
+    if now.opacity.value != was.opacity.value {
+        patch.opacity = Some(now.opacity.value);
     }
-    if after.preserve_pitch != before.preserve_pitch {
-        patch.preserve_pitch = Some(after.preserve_pitch);
+    if after.sound.keep_pitch != before.sound.keep_pitch {
+        patch.keep_pitch = Some(after.sound.keep_pitch);
     }
-    if after.audio_stream != before.audio_stream {
-        patch.audio_stream = Some(after.audio_stream);
-    }
-    if after.flip_h != before.flip_h {
-        patch.flip_h = Some(after.flip_h);
-    }
-    if after.flip_v != before.flip_v {
-        patch.flip_v = Some(after.flip_v);
-    }
-    if after.blend != before.blend {
-        patch.blend = Some(if after.blend.is_empty() {
-            "normal".to_owned()
-        } else {
-            after.blend.clone()
-        });
-    }
-    if after.crop != before.crop {
-        patch.crop = Some(after.crop);
-    }
-    if after.mask != before.mask {
-        patch.mask = Some(after.mask);
-    }
-    if after.shape != before.shape
-        && let Some(shape) = after.shape.clone()
+    if let (Content::Media(cut), Content::Media(old)) = (&after.content, &before.content)
+        && cut.stream != old.stream
     {
-        patch.shape = Some(shape);
+        patch.stream = Some(cut.stream);
     }
-    commands.extend(key_commands(id, before, after));
-    if after.text != before.text {
-        patch.text = Some(after.text.clone());
+    if now.flip_h != was.flip_h {
+        patch.flip_h = Some(now.flip_h);
     }
-    if after.video_effects != before.video_effects {
-        patch.video_effects = Some(after.video_effects.clone());
+    if now.flip_v != was.flip_v {
+        patch.flip_v = Some(now.flip_v);
+    }
+    if now.blend != was.blend {
+        patch.blend = Some(now.blend.clone());
+    }
+    if now.crop != was.crop {
+        patch.crop = Some(now.crop);
+    }
+    if after.masks != before.masks {
+        patch.masks = Some(doc_view::masks_owned(&after.masks));
+    }
+    if now.motion != was.motion {
+        patch.motion = Some(now.motion.clone());
+    }
+    if let Some(shape) = doc_view::shape(after)
+        && doc_view::shape(before) != Some(shape)
+    {
+        patch.shape = Some(shape.clone());
+    }
+    commands.extend(key_commands(item, before, after));
+    if let Some(title) = doc_view::title(after)
+        && doc_view::title(before) != Some(title)
+    {
+        patch.title = Some(title.clone());
+    }
+    if after.effects != before.effects {
+        patch.effects = Some(doc_view::chain_owned(&after.effects));
     }
     if after.filters != before.filters {
-        patch.filters = Some(after.filters.clone());
+        patch.filters = Some(doc_view::chain_owned(&after.filters));
     }
-    if patch != ClipPatch::default() {
-        commands.push(Command::UpdateClip {
-            clip_id: id.to_owned(),
-            patch,
-        });
+    if patch != ItemPatch::default() {
+        commands.push(Command::UpdateClip { item, patch });
     }
     commands
 }
@@ -2004,28 +2522,29 @@ fn clip_commands(id: &str, before: &Clip, after: &Clip, magnetic: bool) -> Vec<C
 /// The commands that turn `before`'s keys into `after`'s: a `SetClipKey`
 /// for every key added or changed, a `ClearClipKey` for every key gone.
 /// Two keys within a hair of each other are the same key.
-fn key_commands(clip_id: &str, before: &Clip, after: &Clip) -> Vec<Command> {
-    let near = |a: f64, b: f64| (a - b).abs() <= model::KEY_EPSILON;
+fn key_commands(item: ItemId, before: &Item, after: &Item) -> Vec<Command> {
     let mut commands = Vec::new();
-    for property in model::KeyProperty::ALL {
-        for key in after.keys_on(property) {
-            let unchanged = before
-                .keys_on(property)
-                .any(|old| near(old.at, key.at) && old.value == key.value && old.ease == key.ease);
+    for property in doc_view::KEY_PROPERTIES {
+        let was = &doc_view::animated(before, property).keys;
+        let now = &doc_view::animated(after, property).keys;
+        for key in now {
+            let unchanged = was.iter().any(|old| {
+                doc_view::near(old.at, key.at) && old.value == key.value && old.ease == key.ease
+            });
             if !unchanged {
                 commands.push(Command::SetClipKey {
-                    clip_id: clip_id.to_owned(),
+                    item,
                     property,
                     at: key.at,
                     value: key.value,
-                    ease: key.ease,
+                    ease: key.ease.clone(),
                 });
             }
         }
-        for old in before.keys_on(property) {
-            if !after.keys_on(property).any(|key| near(old.at, key.at)) {
+        for old in was {
+            if !now.iter().any(|key| doc_view::near(old.at, key.at)) {
                 commands.push(Command::ClearClipKey {
-                    clip_id: clip_id.to_owned(),
+                    item,
                     property,
                     at: old.at,
                 });
@@ -2037,14 +2556,18 @@ fn key_commands(clip_id: &str, before: &Clip, after: &Clip) -> Vec<Command> {
 
 /// The colour panel's rows: the adjust package's parameters, at the values
 /// the clip's chain holds or at the defaults when the clip carries none.
-/// Every one can be keyed; `at` is the playhead's place in the clip, `0..=1`,
-/// or None when it is outside - a keyed knob then shows its ride's value
-/// there, and its cluster says whether a key sits under the playhead.
-fn adjust_rows(chain: &[AppliedFilter], at: Option<f64>) -> Vec<AppliedParamData> {
+/// Every one can be keyed; `at` is the playhead's place on the clip's
+/// content time, or None when it is outside the clip - a keyed knob shows
+/// its ride's value there, and its cluster says whether a key sits under
+/// the playhead.
+fn adjust_rows(chain: &[&Effect], at: Option<Tick>) -> Vec<AppliedParamData> {
     let Some(package) = Catalogue::builtin().get(ADJUST_ID) else {
         return Vec::new();
     };
-    let held = chain.iter().find(|entry| entry.id == ADJUST_ID);
+    let held = chain
+        .iter()
+        .copied()
+        .find(|entry| entry.package == ADJUST_ID);
     package
         .manifest
         .params
@@ -2052,12 +2575,13 @@ fn adjust_rows(chain: &[AppliedFilter], at: Option<f64>) -> Vec<AppliedParamData
         // The wheels and curves are drawn by widgets of their own.
         .filter(|param| !param.kind.is_compound())
         .map(|param| {
-            let keyed = held.is_some_and(|entry| entry.is_keyed(&param.key));
+            let keyed = held.is_some_and(|entry| doc_view::param_keyed(entry, &param.key));
             let (here, prev, next) = match (held, at) {
                 (Some(entry), Some(at)) if keyed => {
-                    let (prev, next) = entry.keys_around(&param.key, at);
+                    let keys = doc_view::param_keys(entry, &param.key);
+                    let (prev, next) = doc_view::keys_around(keys, at);
                     (
-                        entry.key_at(&param.key, at).is_some(),
+                        doc_view::key_near(keys, at).is_some(),
                         prev.is_some(),
                         next.is_some(),
                     )
@@ -2065,12 +2589,8 @@ fn adjust_rows(chain: &[AppliedFilter], at: Option<f64>) -> Vec<AppliedParamData
                 _ => (false, false, false),
             };
             let value = match (held, at) {
-                (Some(entry), Some(at)) => entry.value_at(&param.key, at, param.default),
-                (Some(entry), None) => entry
-                    .params
-                    .get(&param.key)
-                    .copied()
-                    .unwrap_or(param.default),
+                (Some(entry), Some(at)) => doc_view::param_at(entry, &param.key, at, param.default),
+                (Some(entry), None) => doc_view::param_or(entry, &param.key, param.default),
                 (None, _) => param.default,
             };
             AppliedParamData {
@@ -2099,6 +2619,48 @@ fn adjust_rows(chain: &[AppliedFilter], at: Option<f64>) -> Vec<AppliedParamData
         .collect()
 }
 
+/// What of a clip's grade is off its default; see `Grade` in the inspector.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct Graded {
+    changed: bool,
+    wheels: bool,
+    curves: bool,
+    /// A knob, or a wheel, rides keys.
+    keyed: bool,
+}
+
+fn grade_of(chain: &[&Effect]) -> Graded {
+    let mut graded = Graded::default();
+    let (Some(package), Some(link)) = (
+        Catalogue::builtin().get(ADJUST_ID),
+        chain.iter().find(|entry| entry.package == ADJUST_ID),
+    ) else {
+        return graded;
+    };
+    for (key, held) in &link.params {
+        let Some(param) = package.manifest.owner(key) else {
+            continue;
+        };
+        let keyed = !held.keys.is_empty();
+        // A wheel's puck rests in the middle, which its own key does not
+        // say; a curve has points only where somebody put them.
+        let rest = if key.ends_with(".x") || key.ends_with(".y") {
+            0.0
+        } else {
+            param.default
+        };
+        let curve = param.kind == ParamType::Curve;
+        if !keyed && !curve && held.value.is_none_or(|value| (value - rest).abs() < 1e-6) {
+            continue;
+        }
+        graded.changed = true;
+        graded.keyed |= keyed;
+        graded.wheels |= param.kind == ParamType::Wheel;
+        graded.curves |= curve;
+    }
+    graded
+}
+
 /// A colour knob's value as the document holds it: RGBA packed into one
 /// number, red in the top byte, as the shader unpacks it.
 fn packed(colour: slint::Color) -> f64 {
@@ -2119,7 +2681,7 @@ fn unpacked(value: f64) -> slint::Color {
 /// picture of its own to take the colour off; `picking` is the knob, by
 /// link and key, whose eyedropper is armed.
 fn chain_colours(
-    chain: &[AppliedFilter],
+    chain: &[&Effect],
     pickable: bool,
     picking: Option<(usize, &str)>,
 ) -> Vec<ColourKnobData> {
@@ -2130,8 +2692,8 @@ fn chain_colours(
         .filter_map(|(index, entry)| {
             let package = catalogue
                 .packages()
-                .find(|package| package.answers_to(&entry.id))?;
-            Some((index, entry, package))
+                .find(|package| package.answers_to(&entry.package))?;
+            Some((index, *entry, package))
         })
         .flat_map(|(index, entry, package)| {
             package
@@ -2140,11 +2702,7 @@ fn chain_colours(
                 .iter()
                 .filter(|param| param.kind == ParamType::Color)
                 .map(move |param| {
-                    let value = entry
-                        .params
-                        .get(&param.key)
-                        .copied()
-                        .unwrap_or(param.default);
+                    let value = doc_view::param_or(entry, &param.key, param.default);
                     let can_automatic = unpacked(param.default).alpha() == 0;
                     ColourKnobData {
                         entry: index as i32,
@@ -2163,13 +2721,13 @@ fn chain_colours(
 
 /// A chain's choices - its enum knobs - a row of segments each, at the
 /// document's value or the default.
-fn chain_choices(chain: &[AppliedFilter]) -> Vec<ChainChoiceData> {
+fn chain_choices(chain: &[&Effect]) -> Vec<ChainChoiceData> {
     let catalogue = Catalogue::builtin();
     let mut choices = Vec::new();
     for (index, entry) in chain.iter().enumerate() {
         let Some(package) = catalogue
             .packages()
-            .find(|package| package.answers_to(&entry.id))
+            .find(|package| package.answers_to(&entry.package))
         else {
             continue;
         };
@@ -2177,11 +2735,7 @@ fn chain_choices(chain: &[AppliedFilter]) -> Vec<ChainChoiceData> {
             if param.kind != ParamType::Enum || param.values.is_empty() {
                 continue;
             }
-            let value = entry
-                .params
-                .get(&param.key)
-                .copied()
-                .unwrap_or(param.default);
+            let value = doc_view::param_or(entry, &param.key, param.default);
             let options: Vec<SharedString> = param
                 .values
                 .iter()
@@ -2222,19 +2776,19 @@ fn chain_choices(chain: &[AppliedFilter]) -> Vec<ChainChoiceData> {
 /// knob its package declares, holding the document's value or the default.
 /// A link no package answers to keeps its row - so it can be removed - and
 /// gets no knobs.
-fn chain_rows(chain: &[AppliedFilter]) -> (Vec<AppliedEntryData>, Vec<AppliedParamData>) {
+fn chain_rows(chain: &[&Effect]) -> (Vec<AppliedEntryData>, Vec<AppliedParamData>) {
     let catalogue = Catalogue::builtin();
     let mut rows = Vec::new();
     let mut knobs = Vec::new();
     for (index, entry) in chain.iter().enumerate() {
         let package = catalogue
             .packages()
-            .find(|package| package.answers_to(&entry.id));
+            .find(|package| package.answers_to(&entry.package));
         rows.push(AppliedEntryData {
-            id: entry.id.as_str().into(),
+            id: entry.package.as_str().into(),
             name: package
                 .map(|package| package.manifest.effect.name.clone())
-                .unwrap_or_else(|| label_of(&entry.id))
+                .unwrap_or_else(|| label_of(&entry.package))
                 .into(),
             on: entry.enabled,
             known: package.is_some(),
@@ -2258,11 +2812,8 @@ fn chain_rows(chain: &[AppliedFilter]) -> (Vec<AppliedEntryData>, Vec<AppliedPar
                 max: 100.0,
                 step: 1.0,
                 default_value: 100.0,
-                value: entry
-                    .params
-                    .get(concat_effects::catalogue::INTENSITY)
-                    .copied()
-                    .unwrap_or(100.0) as f32,
+                value: doc_view::param_or(entry, concat_effects::catalogue::INTENSITY, 100.0)
+                    as f32,
                 fmt: ParamFormat::Percent,
                 keyable: false,
                 keyed: false,
@@ -2294,11 +2845,7 @@ fn chain_rows(chain: &[AppliedFilter]) -> (Vec<AppliedEntryData>, Vec<AppliedPar
                 max: param.max as f32,
                 step: step as f32,
                 default_value: param.default as f32,
-                value: entry
-                    .params
-                    .get(&param.key)
-                    .copied()
-                    .unwrap_or(param.default) as f32,
+                value: doc_view::param_or(entry, &param.key, param.default) as f32,
                 fmt: format_of(&param.unit),
                 keyable: false,
                 keyed: false,
@@ -2314,16 +2861,17 @@ fn chain_rows(chain: &[AppliedFilter]) -> (Vec<AppliedEntryData>, Vec<AppliedPar
 /// A link's wheels and curves as the inspector draws them: the values the
 /// link holds, or the defaults when there is no link yet. `entry` is its
 /// index in the chain, -1 for the Adjust panel; `keys` is the playhead's
-/// place in the clip when the wheels can carry keys - Some(None) when it is
-/// outside - and None when they cannot.
+/// place on the clip's content time when the wheels can carry keys -
+/// Some(None) when it is outside the clip - and None when they cannot.
 fn grading_rows(
     package: &concat_effects::Package,
-    link: Option<&AppliedFilter>,
+    link: Option<&Effect>,
     entry: i32,
-    keys: Option<Option<f64>>,
+    keys: Option<Option<Tick>>,
 ) -> (Vec<WheelData>, Vec<(CurveData, Vec<CurvePointData>)>) {
-    let empty = std::collections::BTreeMap::new();
-    let params = link.map_or(&empty, |link| &link.params);
+    // The knobs' own values: what a curve's points are read from.
+    let params = link.map(doc_view::plain_params).unwrap_or_default();
+    let params = &params;
     let mut wheels = Vec::new();
     let mut curves = Vec::new();
     for param in &package.manifest.params {
@@ -2332,15 +2880,16 @@ fn grading_rows(
                 let [x, y, m] = grading::wheel_keys(&param.key);
                 let at = keys.flatten();
                 let value = |name: &str, fallback: f64| match (link, at) {
-                    (Some(link), Some(at)) => link.value_at(name, at, fallback),
+                    (Some(link), Some(at)) => doc_view::param_at(link, name, at, fallback),
                     _ => params.get(name).copied().unwrap_or(fallback),
                 };
-                let keyed = link.is_some_and(|link| link.is_keyed(&m));
+                let keyed = link.is_some_and(|link| doc_view::param_keyed(link, &m));
                 let (here, prev, next) = match (link, at) {
                     (Some(link), Some(at)) if keyed => {
-                        let (prev, next) = link.keys_around(&m, at);
+                        let held = doc_view::param_keys(link, &m);
+                        let (prev, next) = doc_view::keys_around(held, at);
                         (
-                            link.key_at(&m, at).is_some(),
+                            doc_view::key_near(held, at).is_some(),
                             prev.is_some(),
                             next.is_some(),
                         )
@@ -2393,23 +2942,21 @@ fn grading_rows(
 }
 
 /// Every link's wheels and curves in a chain, for the stack.
-fn chain_grading(
-    chain: &[AppliedFilter],
-) -> (Vec<WheelData>, Vec<(CurveData, Vec<CurvePointData>)>) {
+fn chain_grading(chain: &[&Effect]) -> (Vec<WheelData>, Vec<(CurveData, Vec<CurvePointData>)>) {
     let catalogue = Catalogue::builtin();
     let mut wheels = Vec::new();
     let mut curves = Vec::new();
     for (index, link) in chain.iter().enumerate() {
         let Some(package) = catalogue
             .packages()
-            .find(|package| package.answers_to(&link.id))
+            .find(|package| package.answers_to(&link.package))
         else {
             continue;
         };
         if package.id() == ADJUST_ID {
             continue;
         }
-        let (more_wheels, more_curves) = grading_rows(package, Some(link), index as i32, None);
+        let (more_wheels, more_curves) = grading_rows(package, Some(*link), index as i32, None);
         wheels.extend(more_wheels);
         curves.extend(more_curves);
     }
@@ -2447,29 +2994,22 @@ fn wheel_partners(param: &str) -> Vec<String> {
 /// The commands that take a wheel's puck keys at `from` to `to` with its
 /// master's key - their values and eases kept - when `param` is a wheel's
 /// master; nothing for any other knob.
-fn partners_moved(
-    link: &AppliedFilter,
-    clip_id: &str,
-    entry: usize,
-    param: &str,
-    from: f64,
-    to: f64,
-) -> Vec<Command> {
+fn partners_moved(link: &Effect, item: ItemId, param: &str, from: Tick, to: Tick) -> Vec<Command> {
     wheel_partners(param)
         .into_iter()
         .filter_map(|name| {
-            let key = link.keys_on(&name)[link.key_at(&name, from)?];
+            let key = doc_view::key_near(doc_view::param_keys(link, &name), from)?.clone();
             Some([
                 Command::ClearEffectKey {
-                    clip_id: clip_id.to_owned(),
-                    entry,
-                    key: name.clone(),
-                    at: from,
+                    item,
+                    effect: link.id,
+                    param: name.clone(),
+                    at: key.at,
                 },
                 Command::SetEffectKey {
-                    clip_id: clip_id.to_owned(),
-                    entry,
-                    key: name,
+                    item,
+                    effect: link.id,
+                    param: name,
                     at: to,
                     value: key.value,
                     ease: key.ease,
@@ -2483,43 +3023,36 @@ fn partners_moved(
 /// The effects a project's clips name that no package answers to - retired
 /// ones, or packages not installed here - by name, each once, in the order
 /// they first appear.
-fn retired_effects(project: &Project) -> Vec<String> {
+fn retired_effects(doc: &Doc) -> Vec<String> {
     let catalogue = Catalogue::builtin();
     let mut names: Vec<String> = Vec::new();
-    for timeline in &project.timelines {
-        for clip in &timeline.clips {
-            for link in &clip.video_effects {
-                if catalogue
-                    .packages()
-                    .any(|package| package.answers_to(&link.id))
-                {
-                    continue;
-                }
-                let name = label_of(&link.id);
-                if !names.contains(&name) {
-                    names.push(name);
-                }
+    for (_, item) in doc.items.iter() {
+        for link in doc_view::chain(&item.effects) {
+            if catalogue
+                .packages()
+                .any(|package| package.answers_to(&link.package))
+            {
+                continue;
+            }
+            let name = label_of(&link.package);
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
     names
 }
 
-/// Names for a notice: the first three, and how many more there are.
-fn few(names: &[String]) -> String {
-    match names.len() {
-        0..=3 => names.join(", "),
-        count => format!("{} +{}", names[..3].join(", "), count - 3),
-    }
-}
-
 /// What the confirmation sheet can ask about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Confirm {
-    /// Deleting a whole track, and every clip on it.
-    RemoveTrack { track_id: String },
+    /// Deleting a whole lane, and every clip on it.
+    RemoveTrack { lane: LaneId },
     /// Exporting over a file that is already at `path`.
     ReplaceExport { path: String },
+    /// Writing subtitles over a file at `path` that the save dialog never
+    /// asked about: `.srt` was added to the name it was given.
+    ReplaceSubtitles { path: String },
     /// Quitting though the project could not be saved, for `error`. A
     /// close that cannot write the project keeps the window, and without
     /// this a disk unplugged, full or read-only made a window that would
@@ -2528,93 +3061,25 @@ pub enum Confirm {
     /// Restarting for a setting that is read only at launch: the project
     /// is saved, and opens again in the new window.
     Restart,
+    /// Applying a new address for the server, which restarts it and so
+    /// stops the `jobs` scripts and apps have running.
+    StopServerJobs { jobs: usize },
+    /// Signing out of the Hub.
+    SignOut,
 }
 
-/// One clip on the clipboard: the clip as it was when copied, the row of
-/// the lane it sat on, and the file it plays. A lane's id belongs to its
-/// timeline, so a paste into another timeline goes by the row instead and
-/// lands the clip on the same row there (#290). A media id belongs to its
-/// project, so a paste into another project goes by the file: the same
-/// id there is another file or none, and the paste laid the wrong footage
-/// down or nothing at all.
+/// One clip on the clipboard: the clip as it was when copied, the place
+/// in its timeline's stack of the lane it sat on, counted from the bottom,
+/// and the file it plays. A lane's id belongs to its timeline, so a paste
+/// into another timeline goes by that place instead and lands the clip on
+/// the same lane there (#290). A media id belongs to its project, so a
+/// paste into another project goes by the file: the same id there is
+/// another file or none.
 #[derive(Clone, Debug)]
 pub struct Held {
     pub row: usize,
-    pub clip: Clip,
-    pub media: Option<model::MediaItem>,
-}
-
-/// The edits that make `placed` - the whole of `source`'s file, just laid
-/// on a free stretch of the lane - into a copy of `source` at `start` on
-/// `track_id`: its frames, speed and placement, and then everything else
-/// it has (see [`match_command`]).
-///
-/// The footage is trimmed at normal speed to what the source covers, then
-/// retimed - the speed command keeps the footage covered and recomputes
-/// the length - and only then moved to `start`, so neighbours there never
-/// push the whole file aside and shift the frames the trims cut.
-fn copy_commands(source: &Clip, placed: &Clip, track_id: &str, start: f64) -> Vec<Command> {
-    let created = &placed.id;
-    let mut commands = Vec::new();
-    let head = source.source_start - placed.source_start;
-    if head.abs() > 1e-6 {
-        commands.push(Command::TrimClip {
-            clip_id: created.clone(),
-            edge: TrimEdge::Start,
-            delta: head,
-            ripple: false,
-        });
-    }
-    // The footage the source covers, at normal speed.
-    let covered = source.duration * source.speed;
-    let tail = covered - (placed.duration - head);
-    if tail.abs() > 1e-6 {
-        commands.push(Command::TrimClip {
-            clip_id: created.clone(),
-            edge: TrimEdge::End,
-            delta: tail,
-            ripple: false,
-        });
-    }
-    if (source.speed - 1.0).abs() > 1e-9 {
-        commands.push(Command::SetClipSpeed {
-            clip_id: created.clone(),
-            ripple: false,
-            speed: source.speed,
-        });
-    }
-    if source.speed_curve.is_some() {
-        commands.push(Command::SetClipSpeedCurve {
-            clip_id: created.clone(),
-            ripple: false,
-            curve: source.speed_curve.clone(),
-        });
-    }
-    commands.push(Command::MoveClips {
-        moves: vec![ClipMove {
-            clip_id: created.clone(),
-            start,
-            track_id: track_id.to_owned(),
-        }],
-    });
-    commands.push(match_command(source, created));
-    commands
-}
-
-/// Makes `created` like `source` in everything but its place, named as a
-/// copy. The whole clip goes, not a list of its fields: the list this
-/// replaced was written before masks, cutouts, stabilizing, backgrounds
-/// and enhancing, and a copy quietly lost every one of them.
-fn match_command(source: &Clip, created: &str) -> Command {
-    let mut like = source.clone();
-    // A title's name follows its words; anything else says it is a copy.
-    if like.text.is_none() {
-        like.name = format!("{} copy", source.name);
-    }
-    Command::MatchClip {
-        clip_id: created.to_owned(),
-        like: Box::new(like),
-    }
+    pub clip: Item,
+    pub media: Option<model::Media>,
 }
 
 /// Where each held clip lands: `(row, start)` per clip in the order held,
@@ -2625,15 +3090,16 @@ fn match_command(source: &Clip, created: &str) -> Command {
 /// nearest open one.
 fn paste_plan(
     held: &[Held],
-    base: f64,
+    base: Tick,
     shift: isize,
     lanes: usize,
     locked: &dyn Fn(usize) -> bool,
-) -> Vec<Option<(usize, f64)>> {
+) -> Vec<Option<(usize, Tick)>> {
     let origin = held
         .iter()
         .map(|held| held.clip.start)
-        .fold(f64::INFINITY, f64::min);
+        .min()
+        .unwrap_or(Tick::ZERO);
     let open: Vec<usize> = (0..lanes).filter(|row| !locked(*row)).collect();
     held.iter()
         .map(|held| {
@@ -2696,10 +3162,6 @@ impl Studio {
             .and_then(|layout| layout.compact.as_ref())
             .and_then(Dock::from_saved)
             .unwrap_or_else(crate::dock::compact_dock);
-        let mut start = crate::panes::start::StartPane::default();
-        if let Some(location) = prefs.project_location() {
-            start.location = location.to_owned();
-        }
         // The remembered log level, unless this run's environment named
         // one: CONCAT_LOG is the louder ask.
         if concat_host::logs::environment_level().is_none()
@@ -2707,7 +3169,7 @@ impl Studio {
                 .log_level
                 .as_deref()
                 .and_then(concat_host::logs::level_named)
-            && level != log::max_level()
+            && level != concat_host::logs::level()
         {
             concat_host::logs::set_level(level);
         }
@@ -2717,41 +3179,56 @@ impl Studio {
         let languages = i18n::languages(&host.dirs);
         let recents = projects::recents(&host.dirs.config);
         let text_presets = presets::all(&host.dirs);
+        let saved_templates = templates::list(&host.dirs.config);
+        // The new-project sheet at the default folder for now; the folder
+        // the last project went in takes its place once it is found to be
+        // there, off this thread (see `start::offer_remembered_folder`).
+        let start = crate::panes::start::StartPane::default();
+        crate::panes::start::offer_remembered_folder(&prefs, &start.location);
         let mut studio = Self {
             prefs,
             library: Default::default(),
             session: None,
             echo: None,
-            empty: Project::new(),
+            document: Document::default(),
             dirty: false,
             autosave: slint::Timer::default(),
+            saved_templates,
             media: crate::panes::media_bin::MediaBin::default(),
             peaks: HashMap::new(),
+            beats: HashMap::new(),
+            beats_pending: HashSet::new(),
+            beats_failed: HashSet::new(),
             strips: HashMap::new(),
             windows: HashMap::new(),
             art_pending: HashSet::new(),
             art_failed: HashSet::new(),
             art_stamp: None,
-            proxied: HashSet::new(),
             window_pending: HashSet::new(),
+            window_failed: HashSet::new(),
             waves: RefCell::new(HashMap::new()),
             lanes: crate::panes::timeline::TimelinePane::default(),
             selection: Vec::new(),
+            media_focused: false,
             playhead: 0.0,
             // ~20px a second: a ten-second cut fits a pane at its default width.
             playing: false,
             transport: slint::Timer::default(),
-            coast: crate::panes::glide::Coast::default(),
-            glide_beat: slint::Timer::default(),
             hover: None,
             hover_hush: slint::Timer::default(),
             clipboard: Vec::new(),
+            settings_held: None,
             monitor: crate::panes::monitor::MonitorPane::default(),
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
+            unread_pending: None,
+            lost_look: None,
             confirm: None,
             transition_selected: None,
+            preview_full: false,
+            full_screen_shown: false,
+            window_was_full: false,
             open_menu: -1,
             menu_bar_token: 0,
             menu_target: None,
@@ -2764,21 +3241,29 @@ impl Studio {
             recents,
             posters: HashMap::new(),
             posters_pending: HashSet::new(),
-            lengths: HashMap::new(),
-            project_name: t("common.untitledProject"),
+            cards: HashMap::new(),
+            // The start sheet's word, in the language just chosen above.
+            project_name: crate::panes::start::untitled_word(),
             dock,
             dock_aside,
             compact: false,
+            speech_docked: false,
             workspace: (0.0, 0.0),
             divider_press: None,
             gesture: Gesture::None,
             stage_guides: Vec::new(),
             inspector_jump: (0, "", ""),
+            words_edit: 0,
+            crop_mode: None,
+            crop_shape: 0,
             media_jump: 0,
             captions_jump: 0,
             audition: None,
+            ungraded: Vec::new(),
             revision: 0,
             flat: None,
+            titles_painting: false,
+            titles_tried: None,
             commit_pending: false,
             commit_targets: Vec::new(),
             words: None,
@@ -2791,19 +3276,26 @@ impl Studio {
             cards_busy: false,
             cards_again: false,
             packages_watch: slint::Timer::default(),
+            carried: None,
             packages_seen: 0,
             packages_pending: None,
             last_commit: None,
+            held: false,
             title_blocks: HashMap::new(),
             drop: None,
             project_sheet: crate::panes::project::ProjectPane::default(),
             captions: crate::panes::captions::CaptionsPane::default(),
+            transcript: crate::panes::transcript::TranscriptPane::default(),
             speech: crate::panes::speech::SpeechPane::with_saved(&host.dirs),
             sounds: crate::panes::sounds::SoundsPane::open(&host.dirs),
             source: None,
             meters: crate::meters::MeterFeed::default(),
             voiceover: crate::panes::voiceover::VoiceoverPane::default(),
+            account: crate::panes::account::AccountPane::default(),
             text_presets,
+            text_shelf: text_shelf::TextShelf::default(),
+            listed: listed::Listed::default(),
+            look_panel: look_panel::LookPanel::default(),
             installed_fonts: presets::installed_fonts(&host.dirs),
             system_fonts: Vec::new(),
             fonts_published: std::cell::Cell::new(None),
@@ -2819,17 +3311,19 @@ impl Studio {
             voice_jobs: HashMap::new(),
             voice_cancel: None,
             voice_failed: HashSet::new(),
-            speed_chosen: (String::new(), Vec::new()),
+            curve_selected: (String::new(), Vec::new()),
             speed_grabbed: None,
             stabilize_retry: HashSet::new(),
+            failed_analyses: HashSet::new(),
+            mask_focus: None,
             enhance_jobs: HashMap::new(),
             enhance_scale: 0.0,
             enhance_strength: concat_host::enhance::DEFAULT_STRENGTH,
             enhance_preview: None,
             enhance_previewing: None,
-            enhance_ticked: HashSet::new(),
+            enhance_tried: None,
             reverse_jobs: HashMap::new(),
-            merge_job: None,
+            merging: None,
             region_job: None,
             pending_stroke: None,
             tripped_strokes: HashSet::new(),
@@ -2860,16 +3354,17 @@ enum DetachPlan {
     Already,
 }
 
-/// How a detach of `clip` goes, given whether its file has sound and
-/// whether a sound detached from it is on the timeline. `DetachAudio`
-/// itself changes nothing when it cannot happen, and says nothing; the
-/// last two answers are what the window says instead.
-fn detach_plan(clip: &Clip, has_audio: bool, detached: bool) -> DetachPlan {
-    if clip.kind != model::ClipKind::Video || !has_audio {
+/// How a detach of a clip goes, given what it is, whether its own sound
+/// is silenced, whether its file has sound and whether a sound detached
+/// from it is on the timeline. `DetachAudio` itself changes nothing when
+/// it cannot happen, and says nothing; the last two answers are what the
+/// window says instead.
+fn detach_plan(kind: Kind, muted: bool, has_audio: bool, detached: bool) -> DetachPlan {
+    if kind != Kind::Video || !has_audio {
         DetachPlan::NoSound
     } else if detached {
         DetachPlan::Already
-    } else if clip.muted == Some(true) {
+    } else if muted {
         DetachPlan::Again
     } else {
         DetachPlan::Detach
@@ -2877,13 +3372,12 @@ fn detach_plan(clip: &Clip, has_audio: bool, detached: bool) -> DetachPlan {
 }
 
 /// Whether a move puts any clip somewhere other than where `before` has
-/// it: another lane, or another start. A drag works in `f32` seconds, so a
-/// start is compared as the drag holds it; one that only went through that
-/// rounding has not moved.
-fn moved_any<'a>(moves: &[ClipMove], before: impl Fn(&str) -> Option<&'a Clip>) -> bool {
+/// it: another lane, or another start. A move that names no lane keeps
+/// the clip's own, and one of a clip that has gone is no move.
+fn moved_any<'a>(moves: &[ClipMove], before: impl Fn(ItemId) -> Option<&'a Item>) -> bool {
     moves.iter().any(|wanted| {
-        before(&wanted.clip_id).is_some_and(|clip| {
-            clip.track_id != wanted.track_id || clip.start as f32 != wanted.start as f32
+        before(wanted.item).is_some_and(|clip| {
+            wanted.lane.is_some_and(|lane| lane != clip.lane) || clip.start != wanted.start
         })
     })
 }
@@ -2919,41 +3413,139 @@ fn edit_point(spans: &[(f64, f64)], playhead: f32, rate: f32, forward: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    use concat_doc::commands::{ClipMove, KeyProperty};
+    use concat_doc::model::{Content, Ease, Item, ItemId, MediaKind, Motion, Move, VoiceKind};
+
     use super::{
         Command, Footprint, Studio, adjust_key_names, chain_choices, chain_colours, chain_rows,
-        colour_about, custom_frame, custom_rate, fps_of, grading_rows, has_hue, home_folder,
-        key_commands, packed, place_in, shown, wheel_partners, write_keyable,
+        clip_edit_commands, colour_about, custom_frame, custom_rate, fps_of, grading_rows, has_hue,
+        home_folder, key_commands, key_field_of, knob_range, packed, shown, wheel_partners,
+        write_keyable,
     };
+    use crate::doc_view::{self, Kind, bench::Bench, tick};
+
+    /// A grade says what of it is off its default: a knob put back where it
+    /// rests is not a change, whatever is stored for it, and a wheel's puck
+    /// rests in the middle.
+    #[test]
+    fn a_grade_knows_what_was_changed() {
+        let mut link = doc_view::new_effect(super::ADJUST_ID);
+        assert_eq!(super::grade_of(&[]), super::Graded::default());
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "temperature", 6500.0);
+        doc_view::set_param(&mut link, "tint", 0.0);
+        doc_view::set_param(&mut link, "gamma.x", 0.0);
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "tint", 12.0);
+        let knob = super::grade_of(&[&link]);
+        assert!(knob.changed && !knob.wheels && !knob.curves && !knob.keyed);
+        doc_view::set_param(&mut link, "gamma.x", 0.2);
+        assert!(super::grade_of(&[&link]).wheels);
+        doc_view::set_param_key(&mut link, "tint", tick(1.0), 0.0, Ease::LINEAR);
+        assert!(super::grade_of(&[&link]).keyed);
+        link.params.clear();
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+    }
+
+    /// A plain title starts with the interface's words in the chosen
+    /// language, and in the look kept for new titles when there is one,
+    /// not the words that look was kept from.
+    #[test]
+    fn a_new_title_is_in_the_chosen_language_and_the_kept_look() {
+        let _language = crate::i18n::language_lock();
+        let root = std::env::temp_dir().join(format!("concat-new-title-{}", std::process::id()));
+        let dirs = concat_host::AppDirs::under(&root);
+        crate::i18n::select("de", &dirs);
+        let mut prefs = crate::prefs::Preferences::default();
+        let bundled = super::new_title_style(&prefs);
+        let kept = concat_doc::model::Title {
+            content: "Words of the title it was kept from".to_owned(),
+            font_family: "Kept Face".to_owned(),
+            ..concat_doc::model::Title::default()
+        };
+        prefs.title_look = Some(crate::prefs::TitleLook::from_title(&kept));
+        let styled = super::new_title_style(&prefs);
+        crate::i18n::select(crate::i18n::ENGLISH, &dirs);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(bundled.content, "Neuer Titel");
+        assert_eq!(bundled.font_family, "Hanken Grotesk");
+        assert_eq!(styled.content, "Neuer Titel");
+        assert_eq!(styled.font_family, "Kept Face");
+        assert!(styled.runs.is_empty());
+    }
+
+    /// A ten-second clip of a file of `kind` at the start of the main
+    /// lane: the bench it is on, its id, and the clip.
+    fn placed(kind: MediaKind) -> (Bench, ItemId, Item) {
+        let mut bench = Bench::new();
+        let media = bench.add_media("take", kind, 10.0);
+        let lane = bench.main_lane();
+        let id = bench.add_clip(media, lane, 0.0);
+        let clip = doc_view::item(bench.doc(), id).expect("the clip").clone();
+        (bench, id, clip)
+    }
 
     /// The inspector writes its Voice isolation into the echo, and the
     /// commit is the difference between the echo and the document: a
-    /// difference with no command dropped the choice, and the inspector's
-    /// Voice only and No voice sprang back to Everything.
+    /// difference with no command would drop the choice, and the
+    /// inspector's Voice only and No voice would spring back to Everything.
     #[test]
     fn a_voice_set_in_the_inspector_is_committed() {
-        use concat_project::model::{Clip, ClipKind as Kind, VoiceMix};
-        let before = Clip::blank("c1", "t1", Kind::Audio, "m1", 0.0, 4.0);
-        for mix in [Some(VoiceMix::KEEP_VOICE), Some(VoiceMix::REMOVE_VOICE)] {
+        let (_, id, before) = placed(MediaKind::Audio);
+        for mix in [
+            doc_view::keep_voice(VoiceKind::Speech),
+            doc_view::remove_voice(VoiceKind::Speech),
+        ] {
             let mut after = before.clone();
-            after.voice = mix;
-            let commands = super::clip_commands("c1", &before, &after, false);
+            after.sound.voice = Some(mix.clone());
+            let commands = clip_edit_commands(id, &before, &after, false);
             assert!(
                 commands.iter().any(|command| matches!(
                     command,
-                    Command::SetClipVoice { voice, .. } if *voice == mix
+                    Command::SetClipVoice { voice, .. } if voice.as_ref() == Some(&mix)
                 )),
                 "no command carries {mix:?}: {commands:?}"
             );
         }
         let mut on = before.clone();
-        on.voice = Some(VoiceMix::KEEP_VOICE);
+        on.sound.voice = Some(doc_view::keep_voice(VoiceKind::Speech));
         assert!(
-            super::clip_commands("c1", &on, &before, false)
+            clip_edit_commands(id, &on, &before, false)
                 .iter()
                 .any(|command| matches!(command, Command::SetClipVoice { voice: None, .. }))
         );
     }
 
+    /// The Animate cards write the clip's motion into the echo; a commit
+    /// with no command for motion would drop the pick, and the card would
+    /// spring back to None. Picked and taken off, each lands.
+    #[test]
+    fn a_motion_picked_in_the_inspector_is_committed() {
+        let (_, id, before) = placed(MediaKind::Video);
+        let mut after = before.clone();
+        after.picture.motion = Motion {
+            enter: Some(Move {
+                name: "pop".to_owned(),
+                len: doc_view::len(0.5),
+            }),
+            ..Motion::default()
+        };
+        let patched = |commands: Vec<Command>| {
+            commands.into_iter().find_map(|command| match command {
+                Command::UpdateClip { patch, .. } => patch.motion,
+                _ => None,
+            })
+        };
+        assert_eq!(
+            patched(clip_edit_commands(id, &before, &after, false)),
+            Some(after.picture.motion.clone())
+        );
+        assert_eq!(
+            patched(clip_edit_commands(id, &after, &before, false)),
+            Some(Motion::default())
+        );
+    }
     /// A row rebuilt with fresh models of the same rows is the same row, so
     /// a publish leaves it - and the dropdown reading it - alone (#622);
     /// a changed option, or any other field, is a change.
@@ -3017,6 +3609,38 @@ mod tests {
         assert_eq!(walk(2.001, false), 1.0);
     }
 
+    /// The three treatments are packages the Treatments switches turn on,
+    /// so they must exist as sound packages; and they are switches, not
+    /// cards, so the Library's sound shelf leaves them out while the rest
+    /// of the sound library stays.
+    #[test]
+    fn the_treatments_are_switches_not_library_cards() {
+        use concat_effects::catalogue::Catalogue;
+        let audio: Vec<&str> = Catalogue::builtin()
+            .of_kind(super::SHELF_KINDS[2])
+            .map(|package| package.manifest.effect.id.as_str())
+            .collect();
+        for id in super::TREATMENTS {
+            assert!(audio.contains(&id), "{id} is a sound package");
+        }
+        let view = Default::default();
+        let (_, shelf) = super::shelves(
+            None,
+            super::SHELF_KINDS[2],
+            &view,
+            &[],
+            &std::cell::RefCell::new(std::collections::HashMap::new()),
+            &std::collections::HashMap::new(),
+            &super::listed::Listed::default(),
+            |package| !super::TREATMENTS.contains(&package.manifest.effect.id.as_str()),
+        );
+        let ids: Vec<String> = shelf.iter().map(|entry| entry.id.to_string()).collect();
+        for id in super::TREATMENTS {
+            assert!(!ids.iter().any(|shown| shown == id), "{id} is not a card");
+        }
+        assert_eq!(ids.len(), audio.len() - super::TREATMENTS.len());
+    }
+
     /// A text box's caret counts bytes and a run counts characters: an
     /// accented letter is one character of two bytes, an offset inside a
     /// character counts it, and one out of the text is held to it.
@@ -3057,118 +3681,39 @@ mod tests {
     /// for the nearest open one; with no lane at all nothing lands.
     #[test]
     fn a_paste_keeps_the_groups_shape_and_lands_on_rows_that_exist() {
-        use concat_project::model::{Clip, ClipKind};
+        let lane = Bench::new().main_lane();
         let held = |row: usize, start: f64| super::Held {
             row,
-            clip: Clip::blank("c", "t", ClipKind::Video, "c", start, 1.0),
+            clip: Item::new(lane, tick(start), doc_view::len(1.0), Content::Layer),
             media: None,
         };
         let group = [held(1, 4.0), held(2, 5.5), held(0, 9.0)];
         let none = |_: usize| false;
+        let at = |row: usize, start: f64| Some((row, tick(start)));
         // At the playhead on the rows copied from.
-        let plan = super::paste_plan(&group, 10.0, 0, 4, &none);
-        assert_eq!(
-            plan,
-            vec![Some((1, 10.0)), Some((2, 11.5)), Some((0, 15.0))]
-        );
+        let plan = super::paste_plan(&group, tick(10.0), 0, 4, &none);
+        assert_eq!(plan, vec![at(1, 10.0), at(2, 11.5), at(0, 15.0)]);
         // After an anchor on row 3: the earliest lands there, the rest
         // keep their distance in rows, held inside the four lanes.
-        let plan = super::paste_plan(&group, 20.0, 2, 4, &none);
-        assert_eq!(
-            plan,
-            vec![Some((3, 20.0)), Some((3, 21.5)), Some((2, 25.0))]
-        );
+        let plan = super::paste_plan(&group, tick(20.0), 2, 4, &none);
+        assert_eq!(plan, vec![at(3, 20.0), at(3, 21.5), at(2, 25.0)]);
         // Another timeline with two lanes: rows past the end fold back.
-        let plan = super::paste_plan(&group, 0.0, 0, 2, &none);
-        assert_eq!(plan, vec![Some((1, 0.0)), Some((1, 1.5)), Some((0, 5.0))]);
+        let plan = super::paste_plan(&group, tick(0.0), 0, 2, &none);
+        assert_eq!(plan, vec![at(1, 0.0), at(1, 1.5), at(0, 5.0)]);
         // A locked row is passed over for the nearest open one.
-        let plan = super::paste_plan(&group, 0.0, 0, 4, &|row| row == 1);
-        assert_eq!(plan, vec![Some((0, 0.0)), Some((2, 1.5)), Some((0, 5.0))]);
+        let plan = super::paste_plan(&group, tick(0.0), 0, 4, &|row| row == 1);
+        assert_eq!(plan, vec![at(0, 0.0), at(2, 1.5), at(0, 5.0)]);
         // No lanes, nothing lands; every lane locked, nothing lands.
         assert!(
-            super::paste_plan(&group, 0.0, 0, 0, &none)
+            super::paste_plan(&group, tick(0.0), 0, 0, &none)
                 .iter()
                 .all(Option::is_none)
         );
         assert!(
-            super::paste_plan(&group, 0.0, 0, 2, &|_| true)
+            super::paste_plan(&group, tick(0.0), 0, 2, &|_| true)
                 .iter()
                 .all(Option::is_none)
         );
-    }
-
-    /// A copy of a split clip's tail, laid right after it, shows the
-    /// tail's frames at the tail's speed - not the file's opening frames,
-    /// which it showed when the whole file was laid over the halves (#335).
-    #[test]
-    fn a_copy_of_a_split_tail_shows_the_tails_frames() {
-        use concat_project::Editor;
-        use concat_project::commands::NewMedia;
-        use concat_project::model::MediaKind;
-        for speed in [1.0, 2.0] {
-            let mut editor = Editor::new();
-            let item = NewMedia {
-                path: "/a.mp4".to_owned(),
-                name: "a.mp4".to_owned(),
-                duration: Some(10.0),
-                kind: MediaKind::Video,
-                width: Some(1920),
-                height: Some(1080),
-                frame_rate: Some(30.0),
-                frame_rate_fraction: Some("30/1".to_owned()),
-                video_codec: Some("h264".to_owned()),
-                audio_codec: None,
-                has_audio: false,
-                audio_tracks: Vec::new(),
-                origin: None,
-                color_space: Default::default(),
-            };
-            let apply =
-                |editor: &mut Editor, command| editor.apply(command).expect("applies").created_id;
-            let media_id = apply(&mut editor, Command::AddMedia { item }).expect("media");
-            let track_id = editor.project().active().tracks[0].id.clone();
-            let add = |start| Command::AddClip {
-                media_id: media_id.clone(),
-                track_id: track_id.clone(),
-                start,
-                ripple: false,
-            };
-            let whole = apply(&mut editor, add(0.0)).expect("clip");
-            apply(
-                &mut editor,
-                Command::SetClipSpeed {
-                    clip_id: whole.clone(),
-                    ripple: false,
-                    speed,
-                },
-            );
-            apply(
-                &mut editor,
-                Command::SplitClips {
-                    clip_ids: vec![whole],
-                    time: 2.0,
-                },
-            );
-            let tail = editor.project().active().clips[1].clone();
-            let end = tail.start + tail.duration;
-
-            let placed = apply(&mut editor, add(end)).expect("copy");
-            let placed = editor
-                .project()
-                .active()
-                .clip(&placed)
-                .expect("placed")
-                .clone();
-            let commands = super::copy_commands(&tail, &placed, &track_id, end);
-            apply(&mut editor, Command::Batch { commands });
-
-            let copy = editor.project().active().clip(&placed.id).expect("copy");
-            assert_eq!(
-                (copy.start, copy.duration, copy.source_start, copy.speed),
-                (end, tail.duration, tail.source_start, speed),
-                "at speed {speed}"
-            );
-        }
     }
 
     /// A detach that cannot happen has a reason to give, and a picture
@@ -3176,49 +3721,145 @@ mod tests {
     #[test]
     fn a_detach_says_why_it_cannot_happen() {
         use super::{DetachPlan, detach_plan};
-        use concat_project::model::{Clip, ClipKind};
-        let video = Clip::blank("v", "t", ClipKind::Video, "v", 0.0, 2.0);
-        assert_eq!(detach_plan(&video, true, false), DetachPlan::Detach);
-        assert_eq!(detach_plan(&video, false, false), DetachPlan::NoSound);
-        assert_eq!(detach_plan(&video, true, true), DetachPlan::Already);
-        let silenced = Clip {
-            muted: Some(true),
-            ..video.clone()
-        };
-        assert_eq!(detach_plan(&silenced, true, false), DetachPlan::Again);
-        assert_eq!(detach_plan(&silenced, true, true), DetachPlan::Already);
-        let sound = Clip::blank("a", "t", ClipKind::Audio, "a", 0.0, 2.0);
-        assert_eq!(detach_plan(&sound, true, false), DetachPlan::NoSound);
+        assert_eq!(
+            detach_plan(Kind::Video, false, true, false),
+            DetachPlan::Detach
+        );
+        assert_eq!(
+            detach_plan(Kind::Video, false, false, false),
+            DetachPlan::NoSound
+        );
+        assert_eq!(
+            detach_plan(Kind::Video, false, true, true),
+            DetachPlan::Already
+        );
+        assert_eq!(
+            detach_plan(Kind::Video, true, true, false),
+            DetachPlan::Again
+        );
+        assert_eq!(
+            detach_plan(Kind::Video, true, true, true),
+            DetachPlan::Already
+        );
+        assert_eq!(
+            detach_plan(Kind::Audio, false, true, false),
+            DetachPlan::NoSound
+        );
     }
 
-    /// A click on a clip is a move to where it already is, and is no edit;
-    /// a start that only went through the drag's `f32` is no move either.
+    /// A scrubbed playhead lands on the nearest target inside the pull, and
+    /// where it was asked to go when none is that near.
+    #[test]
+    fn a_scrub_is_pulled_to_the_nearest_edge_in_reach() {
+        // Every number here is exact in binary, the edge of the pull too.
+        // No steps here: the targets alone.
+        let pulled = |time, targets: &[f32]| {
+            super::edit::scrub_lands(time, 0.25, targets.iter().copied(), None)
+        };
+        let edges = [0.0, 2.0, 2.5, 5.0];
+        assert_eq!(pulled(2.125, &edges), 2.0);
+        assert_eq!(pulled(2.375, &edges), 2.5);
+        assert_eq!(pulled(3.5, &edges), 3.5);
+        // On the edge of the pull is outside it.
+        assert_eq!(pulled(4.75, &edges), 4.75);
+        assert_eq!(pulled(1.0, &[]), 1.0);
+    }
+
+    /// A stepped scrub lands on the nearest frame of the timeline's rate,
+    /// a whole rate or a slowed one, on the nearest of every five frames,
+    /// or on the nearest half second; a snap target inside the pull wins
+    /// over the steps, and Smooth leaves the scrub where it was asked.
+    #[test]
+    fn a_stepped_scrub_lands_on_the_grid_unless_a_target_is_in_reach() {
+        use super::edit::scrub_lands;
+        use crate::prefs::PlayheadStep;
+        use concat_doc::Rate;
+
+        let none: [f32; 0] = [];
+        // Where a landing puts the playhead, as the document reads it back:
+        // the frame showing there, which must be the frame stepped to and
+        // not the one before it, and how far that is from the frame's
+        // first tick.
+        let lands_on = |rate: Rate, landed: f32, k: i64| {
+            let at = doc_view::tick(f64::from(landed));
+            assert_eq!(rate.frame_at(at), Some(k), "{landed} s at {rate}");
+            let start = doc_view::secs(rate.frame_start(k).unwrap());
+            // As near as the playhead's own seconds can say it.
+            let grain = 2.0 * f64::from(f32::EPSILON) * start.max(1.0);
+            assert!(
+                (doc_view::secs(at) - start).abs() <= grain,
+                "{landed} s is not the start of frame {k} at {rate}"
+            );
+        };
+
+        // Thirty a second: 1.01 s is frame 30, 1.02 s nearer frame 31.
+        let thirty = PlayheadStep::Frame.grid(Rate::FPS_30);
+        lands_on(Rate::FPS_30, scrub_lands(1.01, 0.0, none, thirty), 30);
+        lands_on(Rate::FPS_30, scrub_lands(1.02, 0.0, none, thirty), 31);
+        // 29.97: frame 300 starts at 10.01 s, and 10.02 s is still on it;
+        // an hour in, frame 107,892 is still that frame and no other.
+        let slowed = PlayheadStep::Frame.grid(Rate::FPS_29_97);
+        lands_on(Rate::FPS_29_97, scrub_lands(10.02, 0.0, none, slowed), 300);
+        let hour = doc_view::secs(Rate::FPS_29_97.frame_start(107_892).unwrap()) as f32 + 0.004;
+        lands_on(
+            Rate::FPS_29_97,
+            scrub_lands(hour, 0.0, none, slowed),
+            107_892,
+        );
+        // Every five frames at thirty: 0.2 s is frame 6, nearest to 5.
+        let fives = PlayheadStep::Frames5.grid(Rate::FPS_30);
+        lands_on(Rate::FPS_30, scrub_lands(0.2, 0.0, none, fives), 5);
+
+        // The half-second grid, whatever the timeline's rate; halfway
+        // goes to the later step.
+        let halves = PlayheadStep::HalfSecond.grid(Rate::FPS_29_97);
+        assert_eq!(scrub_lands(1.2, 0.0, none, halves), 1.0);
+        assert_eq!(scrub_lands(1.3, 0.0, none, halves), 1.5);
+        assert_eq!(scrub_lands(1.25, 0.0, none, halves), 1.5);
+        let seconds = PlayheadStep::Second.grid(Rate::FPS_30);
+        assert_eq!(scrub_lands(2.6, 0.0, none, seconds), 3.0);
+
+        // A target inside the pull wins over the step; one outside it
+        // leaves the step to decide.
+        assert_eq!(scrub_lands(1.2, 0.0625, [1.25], halves), 1.25);
+        assert_eq!(scrub_lands(1.2, 0.0625, [1.375], halves), 1.0);
+
+        // Smooth: only the targets pull.
+        let smooth = PlayheadStep::Smooth.grid(Rate::FPS_30);
+        assert_eq!(smooth, None);
+        assert_eq!(scrub_lands(1.01, 0.0, none, smooth), 1.01);
+        assert_eq!(scrub_lands(1.01, 0.0625, [1.0], smooth), 1.0);
+    }
+
+    /// A click on a clip is a move to where it already is, and is no edit:
+    /// its own lane, named or not, at its own start.
     #[test]
     fn a_click_moves_nothing() {
-        use concat_project::commands::ClipMove;
-        use concat_project::model::{Clip, ClipKind};
-        let clip = Clip::blank("c", "t", ClipKind::Video, "c", 1.1, 2.0);
-        let before = |id: &str| (id == "c").then_some(&clip);
-        let to = |start: f64, track: &str| {
+        let mut bench = Bench::new();
+        let media = bench.add_media("take", MediaKind::Video, 2.0);
+        let (lane, other) = (bench.main_lane(), bench.lane(0));
+        let id = bench.add_clip(media, lane, 1.1);
+        let clip = doc_view::item(bench.doc(), id).expect("the clip").clone();
+        let before = |asked: ItemId| (asked == id).then_some(&clip);
+        let to = |start: f64, lane| {
             vec![ClipMove {
-                clip_id: "c".into(),
-                start,
-                track_id: track.into(),
+                item: id,
+                start: tick(start),
+                lane,
             }]
         };
-        assert!(!super::moved_any(&to(1.1, "t"), before));
-        assert!(!super::moved_any(&to(f64::from(1.1_f32), "t"), before));
-        assert!(super::moved_any(&to(1.2, "t"), before));
-        assert!(super::moved_any(&to(1.1, "u"), before));
+        assert!(!super::moved_any(&to(1.1, Some(lane)), before));
+        assert!(!super::moved_any(&to(1.1, None), before));
+        assert!(super::moved_any(&to(1.2, Some(lane)), before));
+        assert!(super::moved_any(&to(1.1, Some(other)), before));
         // A clip that has gone is not a move.
         let gone = vec![ClipMove {
-            clip_id: "x".into(),
-            start: 9.0,
-            track_id: "t".into(),
+            item: concat_doc::commands::placeholder(),
+            start: tick(9.0),
+            lane: Some(lane),
         }];
         assert!(!super::moved_any(&gone, before));
     }
-
     /// A wheel is keyed as one knob: named by itself or by any of its own
     /// keys, it keys its puck and master; its master's key takes the puck's
     /// with it in the keyframes pane; any other knob keys alone.
@@ -3243,7 +3884,6 @@ mod tests {
     /// nothing, and a link's own values where it holds them.
     #[test]
     fn the_adjust_panel_draws_its_wheels_and_curves() {
-        use concat_project::model::AppliedFilter;
         let package = concat_effects::Catalogue::builtin()
             .get("concat.adjust")
             .expect("a built-in");
@@ -3265,10 +3905,12 @@ mod tests {
             ["luma", "red", "green", "blue"]
         );
         assert!(curves.iter().all(|(_, points)| points.is_empty()));
-        let mut link = AppliedFilter::new("concat.adjust");
-        link.params.insert("gain.x".to_owned(), 0.25);
-        link.params.insert("gain.m".to_owned(), -0.5);
-        crate::grading::set_curve_point(&mut link.params, "red", -1, 0.5, 0.6);
+        let mut link = doc_view::new_effect("concat.adjust");
+        doc_view::set_param(&mut link, "gain.x", 0.25);
+        doc_view::set_param(&mut link, "gain.m", -0.5);
+        let mut values = doc_view::plain_params(&link);
+        crate::grading::set_curve_point(&mut values, "red", -1, 0.5, 0.6);
+        doc_view::set_plain_params(&mut link, &values);
         let (wheels, curves) = grading_rows(package, Some(&link), -1, None);
         assert_eq!((wheels[2].x, wheels[2].master), (0.25, -0.5));
         assert!(!wheels[2].keyable, "a stack's wheels take no keys");
@@ -3282,33 +3924,34 @@ mod tests {
     /// caller says, lit for the one knob armed.
     #[test]
     fn a_colour_knob_is_a_swatch() {
-        use concat_project::model::AppliedFilter;
-        let mut link = AppliedFilter::new("concat.chroma-key");
-        let (_, knobs) = chain_rows(std::slice::from_ref(&link));
+        let mut link = doc_view::new_effect("concat.chroma-key");
+        let (_, knobs) = chain_rows(&[&link]);
         assert!(knobs.iter().all(|knob| knob.key != "color"), "no slider");
         assert!(
             knobs.iter().all(|knob| knob.key != "view"),
             "a choice, not a slider"
         );
         assert!(knobs.iter().any(|knob| knob.key == "strength"));
-        let colours = chain_colours(std::slice::from_ref(&link), true, None);
+        let colours = chain_colours(&[&link], true, None);
         assert_eq!(colours.len(), 1);
         assert_eq!(colours[0].key, "color");
         assert!(colours[0].automatic && colours[0].can_automatic);
         assert!(colours[0].pickable && !colours[0].picking);
         let blue = slint::Color::from_argb_u8(255, 0x00, 0x47, 0xbb);
-        link.params.insert("color".to_owned(), packed(blue));
-        assert_eq!(link.params["color"], f64::from(0x0047_bbffu32));
-        let picked = chain_colours(std::slice::from_ref(&link), false, Some((0, "color")));
+        doc_view::set_param(&mut link, "color", packed(blue));
+        assert_eq!(
+            doc_view::param(&link, "color"),
+            Some(f64::from(0x0047_bbffu32))
+        );
+        let picked = chain_colours(&[&link], false, Some((0, "color")));
         assert_eq!(picked[0].value, blue);
         assert!(!picked[0].automatic && picked[0].can_automatic);
         assert!(!picked[0].pickable && picked[0].picking);
-        let choices = chain_choices(&[link]);
+        let choices = chain_choices(&[&link]);
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].key, "view");
         assert_eq!(choices[0].current, 0);
     }
-
     /// A pick is the mean of the five by five pixels about the point, in
     /// light, and nothing off the picture; a grey has no hue to key.
     #[test]
@@ -3459,9 +4102,6 @@ mod tests {
         assert!(!box_.contains(x, 0.5 - 6.0 / 1080.0, FRAME));
     }
 
-    /// A knob over a property with no keys writes the constant; over one
-    /// that rides, it writes the key at the playhead and leaves the
-    /// constant alone. The echo's keys then become one command each.
     /// A batch's position and turn move by the knob's change and its scale
     /// by the knob's factor; the first clip, the knob's reference, lands on
     /// the knob's value, and a field that is not a placement is set outright.
@@ -3478,28 +4118,34 @@ mod tests {
         // A size is a size for every title in the batch.
         assert_eq!(batch_value(ClipField::FontSize, 0.08, 0.05, 0.02), 0.08);
         assert_eq!(relative_property(ClipField::FontSize), None);
-        // Volume is absolute: different starting gains land on the same level.
+        // A level is absolute: whatever each clip was at, it lands on the
+        // knob's value, not at its old distance from the first clip.
         assert_eq!(relative_property(ClipField::Volume), None);
         for current in [0.0, 0.25, 1.0, 2.0] {
             assert_eq!(batch_value(ClipField::Volume, 0.5, 1.0, current), 0.5);
         }
     }
 
+    /// A knob over a property with no keys writes its value; over one
+    /// that rides, it writes the key at the playhead and leaves the value
+    /// alone. The echo's keys then become one command each, and the
+    /// playhead's place on a clip's content is held to the clip's ends.
     #[test]
     fn a_keyed_property_is_written_as_a_key_and_committed_as_commands() {
-        use concat_project::model::{Clip, ClipKind, KeyEase, KeyProperty};
-        let before = Clip::blank("c1", "t1", ClipKind::Video, "clip", 0.0, 10.0);
+        let (_, id, before) = placed(MediaKind::Video);
         let mut after = before.clone();
-        write_keyable(&mut after, KeyProperty::Scale, 2.0, 0.5);
-        assert_eq!(after.scale, 2.0, "no keys: the constant");
-        assert!(key_commands("c1", &before, &after).is_empty());
+        write_keyable(&mut after, KeyProperty::Scale, 2.0, tick(5.0));
+        assert_eq!(after.picture.scale.value, 2.0, "no keys: the value");
+        assert!(key_commands(id, &before, &after).is_empty());
 
-        after.set_key(KeyProperty::Scale, 0.25, 1.0, KeyEase::LINEAR);
-        write_keyable(&mut after, KeyProperty::Scale, 3.0, 0.75);
-        assert_eq!(after.scale, 2.0, "keyed: the constant is left alone");
-        assert_eq!(after.value_at(KeyProperty::Scale, 0.75), 3.0);
-        assert_eq!(shown(&after, KeyProperty::Scale, 0.75), 3.0);
-        let commands = key_commands("c1", &before, &after);
+        doc_view::set_key(&mut after.picture.scale.keys, tick(2.5), 1.0, Ease::LINEAR);
+        write_keyable(&mut after, KeyProperty::Scale, 3.0, tick(7.5));
+        assert_eq!(
+            after.picture.scale.value, 2.0,
+            "keyed: the value is left alone"
+        );
+        assert_eq!(shown(&after, KeyProperty::Scale, tick(7.5)), 3.0);
+        let commands = key_commands(id, &before, &after);
         assert_eq!(commands.len(), 2, "one per key: {commands:?}");
         assert!(commands.iter().all(|command| matches!(
             command,
@@ -3510,14 +4156,71 @@ mod tests {
         )));
 
         let mut gone = after.clone();
-        gone.clear_key(KeyProperty::Scale, 0.25);
-        let commands = key_commands("c1", &after, &gone);
+        gone.picture
+            .scale
+            .keys
+            .retain(|key| !doc_view::near(key.at, tick(2.5)));
+        let commands = key_commands(id, &after, &gone);
         assert!(
-            matches!(commands.as_slice(), [Command::ClearClipKey { at, .. }] if (*at - 0.25).abs() < 1e-9),
+            matches!(commands.as_slice(), [Command::ClearClipKey { at, .. }] if *at == tick(2.5)),
             "{commands:?}"
         );
-        assert_eq!(place_in(&after, 2.5), 0.25);
-        assert_eq!(place_in(&after, 12.0), 1.0, "held to the end");
+        assert_eq!(doc_view::content_at(&after, tick(2.5)), tick(2.5));
+        assert_eq!(
+            doc_view::content_at(&after, tick(12.0)),
+            tick(10.0),
+            "held to the end"
+        );
+    }
+
+    /// Width and height key the way scale does: a knob on an unkeyed pull
+    /// sets its value, and once it carries keys the knob writes a key
+    /// that the commit carries, while the other axis is left as it was.
+    /// Every keyable property has a field that names it and back, which
+    /// is what lets an inspector row and a Keyframes row find each other.
+    #[test]
+    fn a_pull_is_keyed_like_a_scale() {
+        let (_, id, before) = placed(MediaKind::Video);
+        let mut after = before.clone();
+        write_keyable(&mut after, KeyProperty::StretchX, 1.5, tick(5.0));
+        assert_eq!(after.picture.stretch_x.value, 1.5, "no keys: the value");
+
+        doc_view::set_key(
+            &mut after.picture.stretch_x.keys,
+            tick(0.0),
+            1.0,
+            Ease::LINEAR,
+        );
+        write_keyable(&mut after, KeyProperty::StretchX, 2.0, tick(10.0));
+        assert_eq!(
+            after.picture.stretch_x.value, 1.5,
+            "keyed: the value is left alone"
+        );
+        assert_eq!(shown(&after, KeyProperty::StretchX, tick(5.0)), 1.5);
+        assert_eq!(shown(&after, KeyProperty::StretchY, tick(5.0)), 1.0);
+        let commands = key_commands(id, &before, &after);
+        assert_eq!(commands.len(), 2, "one per key: {commands:?}");
+        assert!(commands.iter().all(|command| matches!(
+            command,
+            Command::SetClipKey {
+                property: KeyProperty::StretchX,
+                ..
+            }
+        )));
+
+        for property in doc_view::KEY_PROPERTIES {
+            assert_eq!(
+                Studio::key_property_of(key_field_of(property)),
+                Some(property)
+            );
+            let (low, high) = knob_range(property);
+            assert!(low < high, "{property:?}");
+        }
+        assert_eq!(
+            knob_range(KeyProperty::StretchY),
+            (0.1, 4.0),
+            "the inspector's"
+        );
     }
 
     /// A batch level lands on every clip as the inspector commits it - one
@@ -3526,86 +4229,66 @@ mod tests {
     /// left behind at the playhead.
     #[test]
     fn a_batch_level_is_one_undo_step_for_every_clip() {
-        use concat_project::model::{KeyEase, KeyProperty, MediaKind};
-        let mut editor = concat_project::Editor::new();
-        let media_id = editor
-            .apply(Command::AddMedia {
-                item: concat_project::commands::NewMedia {
-                    path: "/a.wav".to_owned(),
-                    name: "a.wav".to_owned(),
-                    duration: Some(10.0),
-                    kind: MediaKind::Audio,
-                    width: None,
-                    height: None,
-                    frame_rate: None,
-                    frame_rate_fraction: None,
-                    video_codec: None,
-                    audio_codec: Some("pcm".to_owned()),
-                    has_audio: true,
-                    audio_tracks: Vec::new(),
-                    origin: None,
-                    color_space: Default::default(),
-                },
-            })
-            .expect("adds")
-            .created_id
-            .expect("id");
-        let track_id = editor.project().active().tracks[0].id.clone();
-        let mut ids = Vec::new();
-        for start in [0.0, 20.0] {
-            let id = editor
-                .apply(Command::AddClip {
-                    media_id: media_id.clone(),
-                    track_id: track_id.clone(),
-                    start,
-                    ripple: false,
-                })
-                .expect("adds")
-                .created_id
-                .expect("id");
-            ids.push(id);
-        }
+        use concat_doc::model::Model;
+        use concat_doc::{Budget, Entry, History, Origin};
+        let mut bench = Bench::new();
+        let media = bench.add_media("a.wav", MediaKind::Audio, 10.0);
+        let lane = bench.main_lane();
+        let ids = [
+            bench.add_clip(media, lane, 0.0),
+            bench.add_clip(media, lane, 20.0),
+        ];
         // The second rides: full, then faded out.
-        for (at, value) in [(0.0, 1.0), (1.0, 0.0)] {
-            editor
-                .apply(Command::SetClipKey {
-                    clip_id: ids[1].clone(),
-                    property: KeyProperty::Volume,
-                    at,
-                    value,
-                    ease: KeyEase::LINEAR,
-                })
-                .expect("keys");
+        for (at, value) in [(0.0, 1.0), (10.0, 0.0)] {
+            bench.apply(&Command::SetClipKey {
+                item: ids[1],
+                property: KeyProperty::Volume,
+                at: tick(at),
+                value,
+                ease: Ease::LINEAR,
+            });
         }
-        editor.end_gesture();
-        let document = editor.project().clone();
+        let document = bench.document.clone();
 
         let mut commands = Vec::new();
-        for id in &ids {
-            let before = document.active().clip(id).expect("clip");
+        for id in ids {
+            let before = doc_view::item(&document, id).expect("clip");
             let mut after = before.clone();
-            crate::batch_volume::set_level(&mut after, before, 0.5, 0.0);
-            commands.extend(super::clip_commands(id, before, &after, false));
+            crate::batch_volume::set_level(&mut after, before, 0.5, tick(0.0));
+            commands.extend(clip_edit_commands(id, before, &after, false));
         }
-        editor.apply(Command::Batch { commands }).expect("applies");
-        let clip = |editor: &concat_project::Editor, id: &str| {
-            editor.project().active().clip(id).expect("clip").clone()
+        let batch = Command::Batch { commands };
+        let mut history: History<Model, Command, Vec<ItemId>> =
+            History::new(document.clone(), Budget::default());
+        let outcome =
+            concat_doc::commands::run(history.current(), &batch, Origin(0)).expect("applies");
+        history
+            .record(
+                outcome.commit.expect("the batch changes the clips"),
+                Entry::new(vec![batch], Vec::new(), Vec::new()),
+            )
+            .expect("the step is kept");
+        let clip = |history: &History<Model, Command, Vec<ItemId>>, id: ItemId| {
+            doc_view::item(history.current(), id).expect("clip").clone()
         };
-        assert_eq!(clip(&editor, &ids[0]).volume, 0.5);
-        let keyed = clip(&editor, &ids[1]);
-        let ride: Vec<f64> = keyed
-            .keys_on(KeyProperty::Volume)
+        assert_eq!(clip(&history, ids[0]).sound.volume.value, 0.5);
+        let ride: Vec<f64> = clip(&history, ids[1])
+            .sound
+            .volume
+            .keys
+            .iter()
             .map(|key| key.value)
             .collect();
         assert_eq!(ride, vec![0.5, 0.0], "the ride moved, no key was added");
 
-        assert!(editor.undo());
-        for id in &ids {
+        assert!(history.undo().is_some());
+        for id in ids {
             assert_eq!(
-                clip(&editor, id),
-                *document.active().clip(id).expect("clip"),
+                clip(&history, id),
+                *doc_view::item(&document, id).expect("clip"),
                 "one undo puts {id} back"
             );
         }
+        assert!(history.undo().is_none(), "it was one step");
     }
 }

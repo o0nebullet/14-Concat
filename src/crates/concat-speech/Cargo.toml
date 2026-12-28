@@ -7,8 +7,11 @@ license.workspace = true
 description = "Speech in and out: on-device transcription with whisper.cpp, and text to speech with Chatterbox and the phone's own voice."
 
 [dependencies]
+concat-core.workspace = true
+concat-doc.workspace = true
 concat-host.workspace = true
 concat-media.workspace = true
+concat-worker.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 
@@ -27,14 +30,22 @@ ort = { workspace = true, optional = true }
 # version ort asks for, per target.
 concat-vision = { workspace = true, optional = true, features = ["infer"] }
 tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
+# Fast captions: Parakeet on ONNX Runtime, opened through the one place
+# every model is (concat-infer). Behind `parakeet`, which the desktop app
+# turns on: a 650 MB model is not for a phone.
+concat-infer = { workspace = true, optional = true }
 
 # What a run says about itself: which model loaded, how long a read took,
 # where a loop ran out. Through the facade, so the window's log file and a
 # terminal both get it; see concat-host's logs.rs.
 log = { version = "0.4", features = ["std"] }
+# A job as one timed line - captions, a read, a split - and the units a
+# line's numbers are said in; see docs/LOGGING.md.
+concat-log.workspace = true
 
 # Transcription: whisper.cpp in-process. Built from source by cmake at build
-# time; on macOS with Metal so the encoder runs on the GPU. `raw-api` for
+# time; on macOS with Metal so the encoder runs on Apple silicon's GPU (an
+# Intel Mac's is not used: transcribe.rs, `whisper_gpu`). `raw-api` for
 # ggml's backend registry: where whisper.cpp is a shared build, its CPU
 # kernels are loaded by hand (transcribe.rs, `cpu_backend`).
 whisper-rs = { version = "0.16", features = ["raw-api"] }
@@ -57,10 +68,21 @@ ort = { workspace = true, optional = true, features = ["coreml"] }
 ort = { workspace = true, optional = true, features = ["directml"] }
 
 [features]
+# Many voices in eight languages: Kokoro on ONNX Runtime, with spelling
+# rules of our own for each language; see kokoro/mod.rs.
+kokoro = ["dep:concat-infer", "dep:concat-vision"]
+# Fast captions in English and 24 European languages; see parakeet.rs.
+parakeet = ["dep:concat-infer", "dep:concat-vision", "dep:realfft"]
 chatterbox = ["dep:ort", "dep:tokenizers", "dep:concat-vision"]
+# Quick voice: Pocket TTS on ONNX Runtime, through concat-infer, its
+# SentencePiece vocabulary read by the tokenizers crate. A few hundred
+# megabytes a language, quick on any CPU; see pocket.rs.
+pocket = ["dep:concat-infer", "dep:concat-vision", "dep:tokenizers"]
 # Voice isolation: DeepFilterNet 3, carried in the app, run on ONNX Runtime's
 # CPU provider on every platform. See isolate.rs.
 isolate = ["dep:concat-vision", "dep:realfft"]
+# Beats: Beat This! small, carried in the app, on the CPU. See beats.rs.
+beats = ["dep:concat-vision", "dep:realfft"]
 
 [lints]
 workspace = true

@@ -30,6 +30,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
+use concat_core::Halt;
+
 use crate::dirs::AppDirs;
 use crate::models;
 
@@ -43,9 +45,6 @@ pub const FIRST_SWITCHABLE: Version = Version::new(0, 2, 5);
 /// GitHub's list of the repository's releases, newest first. A hundred
 /// covers years of releases at this pace.
 const RELEASES_URL: &str = "https://api.github.com/repos/jub0t/Concat/releases?per_page=100";
-
-/// What a download that was stopped says.
-pub const CANCELLED: &str = "the download was cancelled";
 
 /// A release's number: `0.2.5`. A tag carries a `v` in front of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,7 +154,7 @@ pub fn releases_from_json(json: &str) -> Result<Vec<Release>, String> {
             })
         })
         .collect();
-    releases.sort_by(|a, b| b.version.cmp(&a.version));
+    releases.sort_by_key(|r| std::cmp::Reverse(r.version));
     releases.dedup_by(|a, b| a.version == b.version);
     Ok(releases)
 }
@@ -240,7 +239,8 @@ impl PackageKind {
 pub enum Fixed {
     /// A Flatpak: Flatpak keeps it up to date.
     Flatpak,
-    /// A phone: its app store keeps it up to date.
+    /// A phone, or the Microsoft Store's package: the store keeps it up
+    /// to date.
     Store,
     /// Not installed from any package this knows - a build from the tree,
     /// a distribution's own package.
@@ -259,6 +259,7 @@ pub fn installed_as() -> Result<PackageKind, Fixed> {
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_path_buf));
             windows_kind(
+                dir.as_deref().is_some_and(in_windows_apps),
                 dir.as_deref()
                     .is_some_and(|dir| dir.join("unins000.exe").is_file()),
                 dir.as_deref().is_some_and(in_program_files),
@@ -278,19 +279,29 @@ pub fn installed_as() -> Result<PackageKind, Fixed> {
 }
 
 /// A Windows install, from where the executable is and what sits beside
-/// it. The setup leaves its
+/// it. The Store's package lives under WindowsApps, which is itself under
+/// Program Files, and the Store updates it. The setup leaves its
 /// uninstaller beside the program; the .msi leaves none and always
 /// installs under Program Files. Anything else - the portable zip, a build
 /// from the tree - came from no installer, and an update from here would
 /// put a second copy beside it rather than replace it.
-fn windows_kind(uninstaller: bool, program_files: bool) -> Result<PackageKind, Fixed> {
-    if uninstaller {
+fn windows_kind(store: bool, uninstaller: bool, program_files: bool) -> Result<PackageKind, Fixed> {
+    if store {
+        Err(Fixed::Store)
+    } else if uninstaller {
         Ok(PackageKind::Setup)
     } else if program_files {
         Ok(PackageKind::Msi)
     } else {
         Err(Fixed::NotFromPackage)
     }
+}
+
+/// Whether `dir` is inside a packaged app's folder: Windows installs every
+/// .msix under a `WindowsApps` folder, whichever the volume.
+fn in_windows_apps(dir: &Path) -> bool {
+    dir.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
 /// Whether `dir` is under one of Windows' Program Files folders.
@@ -433,16 +444,16 @@ pub fn folder(dirs: &AppDirs) -> PathBuf {
 }
 
 /// Fetches `package` into `folder` and checks it against its digest,
-/// reporting `(received, total)` bytes as it goes and stopping when
-/// `cancel` is set. One package at a time: whatever an earlier switch left
-/// in the folder goes first, but a partial of this same package stays and
-/// is resumed.
+/// reporting `(received, total)` bytes as it goes and ending with
+/// [`Halt::Cancelled`] when `cancel` is set. One package at a time:
+/// whatever an earlier switch left in the folder goes first, but a partial
+/// of this same package stays and is resumed.
 pub fn download_package(
     package: &Package,
     folder: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Halt> {
     std::fs::create_dir_all(folder)
         .map_err(|error| format!("could not create {}: {error}", folder.display()))?;
     let partial = folder.join(format!("{}.part", package.file));
@@ -454,17 +465,10 @@ pub fn download_package(
             }
         }
     }
-    models::download(
-        &package.url,
-        &partial,
-        package.bytes,
-        cancel,
-        CANCELLED,
-        progress,
-    )?;
+    models::download(&package.url, &partial, package.bytes, cancel, progress)?;
     if let Err(error) = models::verify(&partial, &package.sha256) {
         let _ = std::fs::remove_file(&partial);
-        return Err(error);
+        return Err(Halt::Failed(error));
     }
     std::fs::rename(&partial, &done)
         .map_err(|error| format!("could not write {}: {error}", done.display()))?;
@@ -643,7 +647,7 @@ pub fn relaunch() -> Result<(), String> {
 /// its bundle, so the Dock shows the one Concat; a build from the tree,
 /// Linux and Windows start the executable itself. Nothing on a phone.
 pub fn restart(project: Option<&Path>) -> Result<(), String> {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    if cfg!(target_os = "android") {
         return Err("a phone's app is started from its launcher".to_owned());
     }
     let mut args: Vec<std::ffi::OsString> = Vec::new();
@@ -696,8 +700,37 @@ fn run(command: &mut Command) -> Result<(), String> {
     })
 }
 
+/// This process set `CONCAT_GPU` itself; see [`draw_in_software`].
+static SOFTWARE_BY_US: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Draws in software from here on, in this process and the workers it
+/// starts, by the environment they all read. A Concat started again by
+/// this one does not take it over: the switch that turns the GPU back on
+/// asks for a restart, and the new window came up in software all the same.
+///
+/// # Safety
+///
+/// Call it only before the process has started a second thread.
+pub unsafe fn draw_in_software() {
+    if std::env::var_os("CONCAT_GPU").is_none() {
+        SOFTWARE_BY_US.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: single-threaded, by the caller's word.
+    unsafe { std::env::set_var("CONCAT_GPU", "software") };
+}
+
+/// Takes back out of a command's environment what this process put into
+/// its own.
+fn as_started(command: &mut Command) -> &mut Command {
+    if SOFTWARE_BY_US.load(std::sync::atomic::Ordering::Relaxed) {
+        command.env_remove("CONCAT_GPU");
+    }
+    command
+}
+
 /// Starts a command and lets it go, with no pipes back to this process.
 fn detach(command: &mut Command) -> Result<(), String> {
+    let command = as_started(command);
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(std::process::Stdio::null())
@@ -756,6 +789,18 @@ fn get_text(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Software chosen by this run is this run's: the Concat it starts next
+    /// reads the setting afresh.
+    #[test]
+    fn a_restart_does_not_inherit_software_drawing() {
+        let mut command = Command::new("concat");
+        assert_eq!(as_started(&mut command).get_envs().count(), 0);
+        SOFTWARE_BY_US.store(true, std::sync::atomic::Ordering::Relaxed);
+        let removed: Vec<_> = as_started(&mut command).get_envs().collect();
+        SOFTWARE_BY_US.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(removed, [(std::ffi::OsStr::new("CONCAT_GPU"), None)]);
+    }
 
     #[test]
     fn a_version_reads_a_tag_and_orders_by_its_numbers() {
@@ -889,14 +934,24 @@ mod tests {
             linux_kind(false, false, false, false, false),
             Err(Fixed::NotFromPackage)
         );
-        // The setup's uninstaller wins even under Program Files,
+        // The Store's package is the Store's, though it sits under Program
+        // Files. The setup's uninstaller wins even under Program Files,
         // where an administrator's run of the setup also puts it; the .msi
         // is the Program Files install without one; the portable zip is
         // neither.
-        assert_eq!(windows_kind(true, false), Ok(PackageKind::Setup));
-        assert_eq!(windows_kind(true, true), Ok(PackageKind::Setup));
-        assert_eq!(windows_kind(false, true), Ok(PackageKind::Msi));
-        assert_eq!(windows_kind(false, false), Err(Fixed::NotFromPackage));
+        assert_eq!(windows_kind(true, false, true), Err(Fixed::Store));
+        assert_eq!(windows_kind(false, true, false), Ok(PackageKind::Setup));
+        assert_eq!(windows_kind(false, true, true), Ok(PackageKind::Setup));
+        assert_eq!(windows_kind(false, false, true), Ok(PackageKind::Msi));
+        assert_eq!(
+            windows_kind(false, false, false),
+            Err(Fixed::NotFromPackage)
+        );
+        assert!(in_windows_apps(Path::new(
+            "C:/Program Files/WindowsApps/jub0t.Concat_1.2.15.0_x64__abc"
+        )));
+        assert!(in_windows_apps(Path::new("D:/windowsapps/Concat")));
+        assert!(!in_windows_apps(Path::new("C:/Program Files/Concat")));
         for kind in [
             PackageKind::Dmg,
             PackageKind::Setup,

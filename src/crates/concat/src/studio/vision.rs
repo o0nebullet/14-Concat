@@ -2,7 +2,46 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 //! Cutouts, stabilization and Enhance.
 
+use concat_core::Halt;
+use concat_doc::commands::SHORTFALL;
+use concat_doc::model::{Cutout, CutoutMode, Media, MediaOrigin, Subject};
+
 use super::*;
+
+/// The narrowest and widest a cutout's brush may be, as shares of the
+/// picture's width: a hair's line to half the picture.
+pub(crate) const MIN_BRUSH: f64 = 0.005;
+pub(crate) const MAX_BRUSH: f64 = 0.5;
+
+/// How soft a new cutout's edge is, as a share of the picture's width.
+const FIRST_FEATHER: f64 = 0.01;
+
+/// A cutout as it is first turned on: the model's mask as it is, looking
+/// for whatever the picture is of.
+fn first_cutout() -> Cutout {
+    Cutout {
+        mode: CutoutMode::Auto,
+        subject: Subject::Auto,
+        feather: FIRST_FEATHER,
+        strokes: Vec::new(),
+    }
+}
+
+/// What a cutout keeps, as an analysis is named by it.
+fn subject_key(subject: &Subject) -> &str {
+    match subject {
+        Subject::Auto => "auto",
+        Subject::Person => "person",
+        Subject::Object => "object",
+        Subject::Unknown(raw) => raw.as_str(),
+    }
+}
+
+/// The source an item covers, in seconds from its in-point: how much of
+/// its file it plays, however fast.
+fn covered_seconds(clip: &Item) -> f64 {
+    doc_view::covered(clip).map_or(0.0, |(_, span)| doc_view::dur_secs(span).abs())
+}
 
 impl Studio {
     // ── cutouts ──
@@ -24,9 +63,14 @@ impl Studio {
         };
         let project = std::path::PathBuf::from(session.path());
         // One analysis per media and subject, keyed the way the job map is.
-        let wanted: Vec<(String, AnalyseRequest)> = Cutouts::requests(self.project(), &project)
+        let wanted: Vec<(String, AnalyseRequest)> = Cutouts::requests(self.doc(), &project)
             .into_iter()
-            .map(|(media_id, request)| (Self::analysis_key(&media_id, request.subject), request))
+            .map(|(media, request)| {
+                (
+                    Self::analysis_key(&media.to_string(), &request.subject),
+                    request,
+                )
+            })
             .collect();
         // One the app died analysing last time is skipped, and said once:
         // starting it again by itself closed the app on every open.
@@ -35,25 +79,30 @@ impl Studio {
             if Cutouts::outstanding(&request) == 0 {
                 continue;
             }
+            let dir =
+                concat_vision::mask_dir(&request.project, &request.media_path, &request.subject);
+            if self.failed_analyses.contains(&dir) {
+                continue;
+            }
             if Cutouts::tripped(&request) {
-                let dir =
-                    concat_vision::mask_dir(&request.project, &request.media_path, request.subject);
                 if self.tripped_strokes.insert(dir) {
-                    log::warn!("cutout: media the app closed while analysing is skipped");
+                    log::warn!(
+                        "cutout: skipped Remove background on a file: Concat closed while analysing it last time, and would again"
+                    );
                     self.notify(&t("studio.removeBackgroundSkipped"), true);
                 }
                 continue;
             }
-            next = Some((id, request));
+            next = Some((id, request, dir));
             break;
         }
-        let Some((id, request)) = next else {
+        let Some((id, request, dir)) = next else {
             return;
         };
         self.cutout_jobs.insert(id.clone(), (false, 0.0));
         let cutouts = Arc::clone(&self.host.cutouts);
         let epoch = crate::host::project_epoch();
-        spawn_in_project(
+        spawn_long_in_project(
             move || {
                 let mut last = (false, -1.0f32);
                 let reporting = id.clone();
@@ -76,9 +125,9 @@ impl Studio {
                         });
                     }
                 });
-                (id, result)
+                (id, dir, result)
             },
-            |studio, _, _, (id, result)| {
+            |studio, _, _, (id, dir, result)| {
                 studio.cutout_jobs.remove(&id);
                 match result {
                     Ok(_) => {
@@ -87,8 +136,13 @@ impl Studio {
                         studio.request_preview();
                         studio.ensure_cutouts();
                     }
-                    Err(error) if error.contains("cancelled") => {}
-                    Err(error) => studio.notify(&tf("studio.removeBackground", &[&error]), true),
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => {
+                        studio.failed_analyses.insert(dir);
+                        studio.notify(&tf("studio.removeBackground", &[&error]), true);
+                        // The next clip waiting has its turn.
+                        studio.ensure_cutouts();
+                    }
                 }
             },
         );
@@ -114,11 +168,15 @@ impl Studio {
         };
         let project = std::path::PathBuf::from(session.path());
         let mut next = None;
-        for (media_id, request) in concat_host::Stabilizers::requests(self.project(), &project) {
+        for (media, request) in concat_host::Stabilizers::requests(self.doc(), &project) {
+            let media_id = media.to_string();
             if concat_host::Stabilizers::outstanding(&request).is_empty() {
                 continue;
             }
             let dir = concat_host::Stabilizers::dir(&request);
+            if self.failed_analyses.contains(&dir) {
+                continue;
+            }
             if concat_host::Stabilizers::tripped(&request) {
                 if self.stabilize_retry.remove(&media_id) {
                     concat_host::jobs::Tripwire::clear(&dir);
@@ -126,22 +184,24 @@ impl Studio {
                     // Skipped, and said once: starting it again by itself
                     // would close the app on every open.
                     if self.tripped_strokes.insert(dir) {
-                        log::warn!("stabilize: media the app closed while measuring is skipped");
+                        log::warn!(
+                            "stabilize: skipped a file: Concat closed while measuring it last time, and would again"
+                        );
                         self.notify(&t("studio.stabilizeSkipped"), true);
                     }
                     continue;
                 }
             }
-            next = Some((media_id, request));
+            next = Some((media_id, request, dir));
             break;
         }
-        let Some((media_id, request)) = next else {
+        let Some((media_id, request, dir)) = next else {
             return;
         };
         self.stabilize_jobs.insert(media_id.clone(), 0.0);
         let stabilizers = Arc::clone(&self.host.stabilizers);
         let epoch = crate::host::project_epoch();
-        spawn_in_project(
+        spawn_long_in_project(
             move || {
                 let mut last = -1.0f32;
                 let reporting = media_id.clone();
@@ -157,9 +217,9 @@ impl Studio {
                         });
                     }
                 });
-                (media_id, result)
+                (media_id, dir, result)
             },
-            |studio, _, _, (media_id, result)| {
+            |studio, _, _, (media_id, dir, result)| {
                 studio.stabilize_jobs.remove(&media_id);
                 match result {
                     Ok(_) => {
@@ -169,8 +229,12 @@ impl Studio {
                         studio.request_preview();
                         studio.ensure_stabilizers();
                     }
-                    Err(error) if error.contains("cancelled") => {}
-                    Err(error) => studio.notify(&tf("studio.stabilize", &[&error]), true),
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => {
+                        studio.failed_analyses.insert(dir);
+                        studio.notify(&tf("studio.stabilize", &[&error]), true);
+                        studio.ensure_stabilizers();
+                    }
                 }
             },
         );
@@ -178,7 +242,7 @@ impl Studio {
 
     /// The zoom a stabilized clip is drawn at and the zoom it would need
     /// to steady every frame, once its media's movement is measured.
-    pub(super) fn stabilize_readout(&self, clip: &Clip) -> Option<(f64, f64)> {
+    pub(super) fn stabilize_readout(&self, clip: &Item) -> Option<(f64, f64)> {
         let (correction, _) = self.stabilize_correction(clip)?;
         Some((correction.zoom, correction.needed))
     }
@@ -188,18 +252,19 @@ impl Studio {
     /// not stabilized or not measured yet.
     fn stabilize_correction(
         &self,
-        clip: &Clip,
+        clip: &Item,
     ) -> Option<(concat_vision::stabilize::Correction, f64)> {
-        let settings = clip.stabilize?;
+        let settings = clip.picture.stabilize.as_ref()?;
         let session = self.session.as_ref()?;
-        let media = self.project().media_by_id(&clip.media_id)?;
+        let media = doc_view::media_of(self.doc(), clip)?;
         let dir =
             concat_vision::stabilize::motion_dir(std::path::Path::new(session.path()), &media.path);
         let motion = concat_vision::stabilize::Motion::read(&dir)?;
-        let speed = clip.speed.max(0.0625);
+        let speed = doc_view::speed(clip).abs().max(0.0625);
+        let start = doc_view::in_point_s(clip);
         let correction = concat_vision::stabilize::path::correct(
             &motion,
-            (clip.source_start, clip.source_start + clip.duration * speed),
+            (start, start + covered_seconds(clip)),
             speed,
             &concat_vision::stabilize::Settings {
                 smoothness: settings.smoothness,
@@ -222,28 +287,23 @@ impl Studio {
     // frame under the playhead, so the person can judge both - and see
     // what the whole run will cost - before committing minutes to it.
 
-    /// Writes one clip's sound as it plays - trimmed, at its speed, with its
-    /// level, fades and effects baked in - to a WAV in the project's audio
-    /// folder, and puts the file in the bin under Generated › Processed. A
-    /// copy, not a replacement: the clip keeps its media and its settings,
-    /// and the file is independent of both, so it can be cut, moved and
-    /// exported like any import.
-    ///
-    /// The export's own audio path does the work, on the clip alone: the
-    /// project is flattened with just this clip on its timeline, the one
-    /// export clip that comes out is moved to the origin, and the mixer
-    /// writes it the way it writes an export's soundtrack.
     /// The clip's menu: its sound as it plays - trimmed, at its speed, with
     /// its level, fades and effects baked in - written to a WAV the user
     /// names, and brought into the bin as a file of its own, selected,
     /// with the bin showing all its media so the new file is in view.
+    ///
+    /// The export's own audio path does the work, on the clip alone: the
+    /// sequence is flattened as if just this clip were on it, the one export
+    /// clip that comes out is moved to the origin, and the mixer writes it
+    /// the way it writes an export's soundtrack.
     ///
     /// A plain import, not a Generated › Processed one: the user picked
     /// where the file goes and what it is called, which makes it theirs
     /// the way a file dragged in is. On a phone, which has no save dialog,
     /// it goes in the project's audio folder under the clip's name.
     pub fn export_clip_audio(&mut self, id: &str) {
-        let Some(clip) = self.clip(id).cloned() else {
+        let (Some(item_id), Some(clip)) = (doc_view::parse::<ItemId>(id), self.clip(id).cloned())
+        else {
             return;
         };
         if !self.clip_has_sound(&clip) {
@@ -257,13 +317,15 @@ impl Studio {
         else {
             return;
         };
-        let mut alone = self.project().clone();
-        alone.active_mut().clips.retain(|held| held.id == clip.id);
-        let Some(mut piece) =
-            concat_export::flatten::flatten_timeline_in(&alone, None, Some(&project_dir))
-                .into_iter()
-                .next()
-        else {
+        let alone = doc_view::showing(self.doc()).map_or_else(Vec::new, |sequence| {
+            concat_export::flatten::clips_of(
+                self.doc(),
+                sequence,
+                Some(&[item_id]),
+                Some(&project_dir),
+            )
+        });
+        let Some(mut piece) = alone.into_iter().next() else {
             self.notify(&t("studio.clipHasNoSound"), true);
             return;
         };
@@ -302,9 +364,6 @@ impl Studio {
         let ask_in = out_dir.clone();
         crate::host::after_dialog(
             move || {
-                if cfg!(any(target_os = "android", target_os = "ios")) {
-                    return Some(ask_in.join(&suggested));
-                }
                 let chosen = crate::platform::save_file(
                     &title,
                     &ask_in,
@@ -333,7 +392,9 @@ impl Studio {
     /// [`Studio::export_clip_audio`], after the person has said where.
     fn write_clip_audio(
         &mut self,
-        name: &str,
+        // The clip's name, which the log leaves out: it can be the
+        // person's own words.
+        _name: &str,
         pieces: Vec<concat_media::audio::AudioClip>,
         duration: f64,
         file: std::path::PathBuf,
@@ -344,12 +405,13 @@ impl Studio {
             .map(std::path::Path::to_path_buf)
             .unwrap_or(out_dir);
         let written = file.to_string_lossy().into_owned();
+        let file_name = crate::studio::file_name_of(&written);
         log::info!(
-            "export audio: {name} ({duration:.2}s, {} piece(s)) to {written}",
-            pieces.len(),
+            "export: a clip's sound to {file_name} · {}",
+            concat_log::span(std::time::Duration::from_secs_f64(duration.max(0.0)))
         );
         self.notify(&t("studio.exportingAudio"), false);
-        spawn_in_project(
+        spawn_long_in_project(
             move || -> Result<concat_host::media::MediaSummary, String> {
                 std::fs::create_dir_all(&out_dir)
                     .map_err(|error| format!("could not create {}: {error}", out_dir.display()))?;
@@ -359,75 +421,46 @@ impl Studio {
             },
             move |studio, _, _, result| match result {
                 Ok(summary) => {
-                    let item = summary.to_new_media();
-                    let path = item.path.clone();
-                    let minted = studio.apply(Command::AddMedia { item }).or_else(|| {
-                        studio
-                            .project()
-                            .media
-                            .iter()
-                            .find(|item| item.path == path)
-                            .map(|item| item.id.clone())
-                    });
+                    let media = summary.to_new_media();
+                    let path = media.path.clone();
+                    let minted = studio
+                        .apply(Command::AddMedia { media })
+                        .and_then(|id| id.typed::<MediaId>())
+                        .or_else(|| studio.media_at_path(&path))
+                        .map(|id| id.to_string());
                     // In view and in hand: the bin on all its media, with
                     // the new file the one thing selected.
-                    studio.media.filter = MediaFilter::All;
-                    studio.media.selected.clear();
-                    if let Some(id) = minted {
-                        studio.media.selected.insert(id);
-                    }
+                    studio.media.show_new(minted);
                     studio.media_jump += 1;
                     studio.notify(&tf("studio.audioExported", &[&written]), false);
                 }
                 Err(error) => {
-                    log::warn!("export audio: {error}");
+                    log::warn!(
+                        "export: writing a clip's sound to {file_name} failed: {error}; nothing was added"
+                    );
                     studio.notify(&tf("studio.couldNotExportAudio", &[&error]), true);
                 }
             },
         );
     }
 
-    /// The Enhance tick in the inspector, for the one selected clip. It
-    /// never starts a run - that is minutes of the machine, and the
-    /// button's to ask for. Ticked, the section's settings and button come
-    /// alive. On a clip with a copy it also switches the clip between the
-    /// copy and its original, one undo step, the copy kept in the bin and
-    /// the cache so ticking again shows it at once.
-    ///
-    /// Unticked means the clip shows its original, so a run still going
-    /// for it is stopped: left alone, it would put the copy on screen when
-    /// it finished, under a tick that says it is off.
+    /// Enhance's switch in the inspector, for the one selected clip: its
+    /// enhanced copy shown, or its original. One undo step; the copy is
+    /// kept in the bin and the cache either way. Nothing on a clip that
+    /// has no copy.
     pub fn clip_enhance_set(&mut self, on: bool) {
         let Some(id) = self.sole_selection() else {
             return;
         };
-        let Some(clip) = self.clip(&id) else {
+        let (Some(item), Some(clip)) = (doc_view::parse::<ItemId>(&id), self.clip(&id)) else {
             return;
         };
-        if self.locked(&clip.track_id) {
+        if self.lane_locked(clip.lane) {
             return;
         }
-        let linked = clip.enhanced.is_some();
-        if !on && self.enhance_jobs.contains_key(&id) {
-            self.host.enhancers.cancel();
-        }
-        if on {
-            self.enhance_ticked.insert(id.clone());
-        } else {
-            self.enhance_ticked.remove(&id);
-        }
-        if linked {
-            self.apply(Command::SetClipEnhanced { clip_id: id, on });
+        if matches!(&clip.content, Content::Media(cut) if cut.enhanced.is_some()) {
+            self.apply(Command::SetClipEnhanced { item, on });
             self.request_preview();
-        }
-    }
-
-    /// Whether clip `clip`'s Enhance section is ticked: its copy shown, or,
-    /// without a copy, the tick put on in this window.
-    pub(super) fn enhance_ticked(&self, clip: &Clip) -> bool {
-        match clip.enhanced.as_ref() {
-            Some(link) => link.on,
-            None => self.enhance_ticked.contains(&clip.id),
         }
     }
 
@@ -456,13 +489,12 @@ impl Studio {
     /// The section's one button: Enhance, or Enhance again on a clip that
     /// has a copy - a run from the original with the settings as they are
     /// now, a copy those settings already made picked up at once rather
-    /// than redone - and Terminate while this clip's run is going. Only on
-    /// a ticked section, as the button is.
+    /// than redone - and Stop while this clip's run is going.
     pub fn clip_enhance_run(&mut self) {
         let Some(id) = self.sole_selection() else {
             return;
         };
-        // Terminate: the run under way for this clip stops after the frame
+        // Stop: the run under way for this clip stops after the frame
         // in hand, and its partial files go; the clip is re-pointed only on
         // a copy that is whole, so it stays as it was.
         if self.enhance_jobs.contains_key(&id) {
@@ -471,34 +503,27 @@ impl Studio {
         }
         if self
             .clip(&id)
-            .is_some_and(|clip| !self.locked(&clip.track_id) && self.enhance_ticked(clip))
+            .is_some_and(|clip| !self.lane_locked(clip.lane))
         {
             self.enhance_clip(&id);
         }
     }
 
-    /// The file Enhance reads for `clip`: its original when it is showing,
-    /// or holding, a copy already - a second run restores the source, not
-    /// the first run's answer.
-    pub(super) fn enhance_source(&self, clip: &Clip) -> Option<model::MediaItem> {
-        let id = clip
-            .enhanced
-            .as_ref()
-            .map_or(&clip.media_id, |link| &link.original);
-        self.project()
-            .media
-            .iter()
-            .find(|item| &item.id == id)
-            .cloned()
+    /// The file Enhance reads for `clip`, with its id: always its original,
+    /// since the cut names the original and an enhanced copy beside it, so
+    /// a second run restores the source, not the first run's answer.
+    pub(super) fn enhance_source(&self, clip: &Item) -> Option<(String, Media)> {
+        let id = doc_view::media_id(clip)?;
+        let media = doc_view::media(self.doc(), id)?.clone();
+        Some((id.to_string(), media))
     }
 
     /// How many times larger `media` comes out at the section's Scale.
-    pub(super) fn enhance_scale_of(&self, media: &model::MediaItem) -> f32 {
-        concat_vision::enhance::scale_of(
-            self.enhance_scale,
-            media.width.unwrap_or(0),
-            media.height.unwrap_or(0),
-        )
+    pub(super) fn enhance_scale_of(&self, media: &Media) -> f32 {
+        let (width, height) = media
+            .size
+            .map_or((0, 0), |size| (size.width.get(), size.height.get()));
+        concat_vision::enhance::scale_of(self.enhance_scale, width, height)
     }
 
     /// "Preview this frame": the middle of the frame of the selected clip
@@ -510,6 +535,9 @@ impl Studio {
         let Some(id) = self.sole_selection() else {
             return;
         };
+        if let Some((_, media)) = self.clip(&id).and_then(|clip| self.enhance_source(clip)) {
+            self.enhance_tried = Some((id.clone(), self.enhance_scale_of(&media)));
+        }
         if self.enhance_previewing.is_some()
             || !self.enhance_jobs.is_empty()
             || self.host.enhancers.is_busy()
@@ -520,24 +548,25 @@ impl Studio {
         let Some(clip) = self.clip(&id).cloned() else {
             return;
         };
-        if clip.kind != model::ClipKind::Video && clip.kind != model::ClipKind::Image {
+        let kind = self.kind(&clip);
+        if kind != Kind::Video && kind != Kind::Image {
             return;
         }
-        let Some(media) = self.enhance_source(&clip) else {
+        let Some((media_id, media)) = self.enhance_source(&clip) else {
             return;
         };
-        if media.width.unwrap_or(0) == 0 || media.height.unwrap_or(0) == 0 {
+        if media.size.is_none() {
             self.notify(&t("studio.fileHasNoPicture"), true);
             return;
         }
         let scale = self.enhance_scale_of(&media);
-        // The moment under the playhead in the original's seconds, which is
-        // the file the preview reads, the clip may be showing a copy of a
-        // span that starts partway into it.
-        let seconds = if clip.kind == model::ClipKind::Image {
+        // The moment under the playhead in the original's seconds, which
+        // is the file the preview reads; a cut's times are always the
+        // original's, whichever of the two it shows.
+        let seconds = if kind == Kind::Image {
             0.0
         } else {
-            self.source_at_playhead(&clip) + Self::original_start(&clip) - clip.source_start
+            self.source_at_playhead(&clip)
         };
         let request = concat_host::enhance::PreviewRequest {
             media_path: media.path.clone(),
@@ -547,8 +576,7 @@ impl Studio {
         self.enhance_previewing = Some((id.clone(), false, 0.0));
         let enhancers = Arc::clone(&self.host.enhancers);
         let epoch = crate::host::project_epoch();
-        let media_id = media.id.clone();
-        spawn_in_project(
+        spawn_long_in_project(
             move || {
                 let mut last = -1.0f32;
                 let result = enhancers.preview(&request, &mut |progress| {
@@ -588,24 +616,26 @@ impl Studio {
                         made.blend_at(studio.enhance_strength);
                         studio.enhance_preview = Some(made);
                     }
-                    Err(error) if error.contains("cancelled") => {}
-                    Err(error) => studio.notify(&tf("studio.enhance", &[&error]), true),
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => {
+                        studio.notify(&tf("studio.enhance", &[&error]), true);
+                    }
                 }
             },
         );
     }
 
-    /// The preview on screen for `clip` read from `media` at `scale`, if
-    /// the last one made is that.
+    /// The preview on screen for clip `clip_id` read from file `media_id`
+    /// at `scale`, if the last one made is that.
     pub(super) fn enhance_preview_for(
         &self,
-        clip: &Clip,
-        media: &model::MediaItem,
+        clip_id: &str,
+        media_id: &str,
         scale: f32,
     ) -> Option<&EnhancePreview> {
         self.enhance_preview.as_ref().filter(|preview| {
-            preview.clip_id == clip.id
-                && preview.media_id == media.id
+            preview.clip_id == clip_id
+                && preview.media_id == media_id
                 && (preview.scale - scale).abs() < 1e-4
         })
     }
@@ -621,32 +651,33 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        if clip.kind != model::ClipKind::Video && clip.kind != model::ClipKind::Image {
+        let kind = self.kind(&clip);
+        if kind != Kind::Video && kind != Kind::Image {
             return;
         }
-        let Some(media) = self.enhance_source(&clip) else {
+        let Some((_, media)) = self.enhance_source(&clip) else {
             return;
         };
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let project = std::path::PathBuf::from(session.path());
-        let (width, height) = (media.width.unwrap_or(0), media.height.unwrap_or(0));
-        if width == 0 || height == 0 {
+        if media.size.is_none() {
             self.notify(&t("studio.fileHasNoPicture"), true);
             return;
         }
         let scale = self.enhance_scale_of(&media);
         let strength = self.enhance_strength;
-        let still = clip.kind == model::ClipKind::Image;
+        let still = kind == Kind::Image;
         // The span the clip shows of the original, and a second either side
         // so a small trim after is still inside the copy: the work is the
         // clip's, not the whole file's.
         let span = (!still).then(|| {
-            let start = Self::original_start(&clip);
-            let covered = clip.duration * clip.speed;
+            let start = doc_view::in_point_s(&clip);
+            let covered = covered_seconds(&clip);
+            let length = media.length.map_or(f64::MAX, doc_view::len_secs);
             let from = (start - ENHANCE_MARGIN).max(0.0);
-            let to = (start + covered + ENHANCE_MARGIN).min(media.duration.unwrap_or(f64::MAX));
+            let to = (start + covered + ENHANCE_MARGIN).min(length);
             (from, (to - from).max(covered))
         });
         let Some(target) =
@@ -664,7 +695,7 @@ impl Studio {
             span,
         };
         let percent = concat_host::enhance::strength_percent(strength);
-        let clip_id = clip.id.clone();
+        let clip_id = id.to_owned();
         self.enhance_jobs.insert(clip_id.clone(), (false, 0.0));
         self.notify(
             &tf(
@@ -675,7 +706,7 @@ impl Studio {
         );
         let enhancers = Arc::clone(&self.host.enhancers);
         let epoch = crate::host::project_epoch();
-        spawn_in_project(
+        spawn_long_in_project(
             move || {
                 let mut last = (false, -1.0f32);
                 let reporting = clip_id.clone();
@@ -702,21 +733,16 @@ impl Studio {
                 studio.enhance_jobs.remove(&clip_id);
                 // A cancelled or failed run leaves the clip as it was: the
                 // job writes under partial names and the clip is only
-                // re-pointed here, on a copy that is whole. Nor is a clip
-                // whose tick went off as the run finished: the copy stays
-                // in the cache, and ticking and Enhance again find it.
-                let ticked = studio
-                    .clip(&clip_id)
-                    .is_some_and(|clip| studio.enhance_ticked(clip));
+                // re-pointed here, on a copy that is whole.
                 match result {
-                    Ok(path) if ticked => {
-                        studio.enhance_ticked.remove(&clip_id);
+                    Ok(path) => {
                         let offset = span.map_or(0.0, |(start, _)| start);
                         studio.adopt_enhanced(&clip_id, &path, scale, percent, offset);
                     }
-                    Ok(_) => {}
-                    Err(error) if error.contains("cancelled") => {}
-                    Err(error) => studio.notify(&tf("studio.enhance", &[&error]), true),
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => {
+                        studio.notify(&tf("studio.enhance", &[&error]), true);
+                    }
                 }
             },
         );
@@ -733,32 +759,25 @@ impl Studio {
         let Some(clip) = self.clip(id).cloned() else {
             return;
         };
-        let audio_only = match clip.kind {
-            model::ClipKind::Video => false,
-            model::ClipKind::Audio => true,
+        let audio_only = match self.kind(&clip) {
+            Kind::Video => false,
+            Kind::Audio => true,
             _ => return,
         };
-        if self.locked(&clip.track_id) {
+        if self.lane_locked(clip.lane) {
             return;
         }
-        let Some(media) = self
-            .project()
-            .media
-            .iter()
-            .find(|item| item.id == clip.media_id)
-            .cloned()
-        else {
+        let Some(media) = doc_view::media_of(self.doc(), &clip).cloned() else {
             return;
         };
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let project = std::path::PathBuf::from(session.path());
-        // The span the clip covers of the file: its in-point, and its
-        // length at its rate - the curve's mean when it has one, which is
-        // what `speed` holds then.
-        let start = clip.source_start;
-        let covered = clip.duration * clip.speed;
+        // The span the clip covers of the file: its in-point, and the
+        // footage its length plays at its pace, a curve's included.
+        let start = doc_view::in_point_s(&clip);
+        let covered = covered_seconds(&clip);
         let Some(target) =
             concat_host::reverse::target_for(&project, &media.path, start, covered, audio_only)
         else {
@@ -772,12 +791,12 @@ impl Studio {
             duration: covered,
             target,
         };
-        let clip_id = clip.id.clone();
+        let clip_id = id.to_owned();
         self.reverse_jobs.insert(clip_id.clone(), 0.0);
         self.notify(&tf("studio.reversing", &[&media.name]), false);
         let reversers = Arc::clone(&self.host.reversers);
         let epoch = crate::host::project_epoch();
-        spawn_in_project(
+        spawn_long_in_project(
             move || {
                 let mut last = -1.0f32;
                 let reporting = clip_id.clone();
@@ -798,8 +817,10 @@ impl Studio {
                 studio.reverse_jobs.remove(&clip_id);
                 match result {
                     Ok(path) => studio.adopt_reversed(&clip_id, &path, start, covered),
-                    Err(error) if error.contains("cancelled") => {}
-                    Err(error) => studio.notify(&tf("studio.reverse", &[&error]), true),
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => {
+                        studio.notify(&tf("studio.reverse", &[&error]), true);
+                    }
                 }
             },
         );
@@ -810,11 +831,12 @@ impl Studio {
     /// its file meanwhile, in which case the copy covers a span the clip
     /// no longer shows, and the ask has to be made again.
     fn adopt_reversed(&mut self, id: &str, path: &std::path::Path, start: f64, covered: f64) {
-        let Some(clip) = self.clip(id).cloned() else {
+        let (Some(item), Some(clip)) = (doc_view::parse::<ItemId>(id), self.clip(id).cloned())
+        else {
             return;
         };
-        if (clip.source_start - start).abs() > 1e-6
-            || (clip.duration * clip.speed - covered).abs() > 1e-6
+        if (doc_view::in_point_s(&clip) - start).abs() > 1e-6
+            || (covered_seconds(&clip) - covered).abs() > 1e-6
         {
             self.notify(&t("studio.clipChangedWhileBeing"), true);
             return;
@@ -826,34 +848,25 @@ impl Studio {
                 return;
             }
         };
-        let mut item = summary.to_new_media();
-        if let Some(original) = self.project().media.iter().find(|m| m.id == clip.media_id) {
-            item.name = format!("{} (reversed)", original.name);
+        let mut file = summary.to_new_media();
+        if let Some(original) = doc_view::media_of(self.doc(), &clip) {
+            file.name = format!("{} (reversed)", original.name);
         }
-        item.origin = Some(model::MediaOrigin::Processed);
+        file.origin = Some(MediaOrigin::Processed);
         self.apply(Command::ReplaceClipMedia {
-            clip_id: id.to_owned(),
             item,
-            source_start: Some(0.0),
+            file,
             enhanced: false,
-            offset: 0.0,
+            copy_start: TickDur::ZERO,
+            source_start: Some(Tick::ZERO),
         });
         self.request_preview();
         self.notify(&t("studio.reversedClipNowShows"), false);
     }
 
-    /// Clip `clip`'s in-point in its original's seconds: its own, or, while
-    /// it shows an enhanced copy of a span, its own moved by where that
-    /// copy starts.
-    fn original_start(clip: &Clip) -> f64 {
-        match &clip.enhanced {
-            Some(link) if link.on => clip.source_start + link.offset,
-            _ => clip.source_start,
-        }
-    }
-
     /// Points clip `id` at the enhanced copy at `path`, probed the way an
-    /// import is, and shows it.
+    /// import is, and shows it. The copy starts `offset` seconds into the
+    /// original, and the clip's times stay the original's.
     fn adopt_enhanced(
         &mut self,
         id: &str,
@@ -862,13 +875,14 @@ impl Studio {
         percent: u32,
         offset: f64,
     ) {
-        let Some(clip) = self.clip(id).cloned() else {
+        let (Some(item), Some(clip)) = (doc_view::parse::<ItemId>(id), self.clip(id).cloned())
+        else {
             return;
         };
-        // The clip's in-point in the copy, which starts `offset` into the
-        // original; a clip moved off the copy's span while it was made is
-        // left as it is rather than pointed past the copy's ends.
-        let start = Self::original_start(&clip) - offset;
+        // The clip's in-point in the copy; a clip moved off the copy's span
+        // while it was made is left as it is rather than pointed past the
+        // copy's ends.
+        let start = doc_view::in_point_s(&clip) - offset;
         if start < -1e-6 {
             self.notify(&t("studio.clipChangedWhileBeing"), true);
             return;
@@ -880,25 +894,25 @@ impl Studio {
                 return;
             }
         };
-        let mut item = summary.to_new_media();
+        let mut file = summary.to_new_media();
         // The bin names the copy after the original, marked with what it
         // was made with - one file can have a copy for each setting -
         // rather than after its cache file.
-        if let Some(original) = self.clip(id).and_then(|clip| self.enhance_source(clip)) {
-            item.name = format!("{} (enhanced {}x, {percent}%)", original.name, times(scale));
+        if let Some((_, original)) = self.enhance_source(&clip) {
+            file.name = format!("{} (enhanced {}x, {percent}%)", original.name, times(scale));
         }
-        if let Some(length) = item.duration
-            && start + clip.duration * clip.speed > length + 1e-3
+        if let Some(length) = file.length.map(doc_view::len_secs)
+            && start + covered_seconds(&clip) > length + doc_view::dur_secs(SHORTFALL)
         {
             self.notify(&t("studio.clipChangedWhileBeing"), true);
             return;
         }
         self.apply(Command::ReplaceClipMedia {
-            clip_id: id.to_owned(),
             item,
-            source_start: Some(start.max(0.0)),
+            file,
             enhanced: true,
-            offset,
+            copy_start: doc_view::dur(offset),
+            source_start: None,
         });
         self.request_preview();
         self.notify(&t("studio.enhancedClipNowShows"), false);
@@ -910,17 +924,18 @@ impl Studio {
         let Some(id) = self.sole_selection() else {
             return;
         };
-        let Some(clip) = self.clip(&id).cloned() else {
+        let (Some(item), Some(clip)) = (doc_view::parse::<ItemId>(&id), self.clip(&id).cloned())
+        else {
             return;
         };
-        let held = clip.cutout.clone().unwrap_or_else(model::Cutout::auto);
+        let held = clip.picture.cutout.clone().unwrap_or_else(first_cutout);
         let cutout = match mode {
-            1 => Some(model::Cutout {
-                mode: model::CutoutMode::Auto,
+            1 => Some(Cutout {
+                mode: CutoutMode::Auto,
                 ..held
             }),
-            2 => Some(model::Cutout {
-                mode: model::CutoutMode::Custom,
+            2 => Some(Cutout {
+                mode: CutoutMode::Custom,
                 ..held
             }),
             _ => None,
@@ -928,17 +943,19 @@ impl Studio {
         if mode == 2 {
             self.painting = true;
         }
-        if cutout != clip.cutout {
-            self.apply(Command::SetClipCutout {
-                clip_id: id,
-                cutout,
-            });
+        // Turned on anew: an analysis that failed is tried again, since
+        // the person asked.
+        if clip.picture.cutout.is_none() && cutout.is_some() {
+            self.failed_analyses.clear();
+        }
+        if cutout != clip.picture.cutout {
+            self.apply(Command::SetClipCutout { item, cutout });
         }
     }
 
     /// The name an analysis runs under: the media and what it keeps.
-    pub(super) fn analysis_key(media_id: &str, subject: model::Subject) -> String {
-        format!("{media_id}:{}", subject.key())
+    pub(super) fn analysis_key(media_id: &str, subject: &Subject) -> String {
+        format!("{media_id}:{}", subject_key(subject))
     }
 
     /// The Subject row: 0 automatic, 1 person, 2 object. A change means
@@ -947,20 +964,23 @@ impl Studio {
         let Some(id) = self.sole_selection() else {
             return;
         };
-        let Some(cutout) = self.clip(&id).and_then(|clip| clip.cutout.clone()) else {
+        let Some(item) = doc_view::parse::<ItemId>(&id) else {
+            return;
+        };
+        let Some(cutout) = self.clip(&id).and_then(|clip| clip.picture.cutout.clone()) else {
             return;
         };
         let subject = match index {
-            1 => model::Subject::Person,
-            2 => model::Subject::Object,
-            _ => model::Subject::Auto,
+            1 => Subject::Person,
+            2 => Subject::Object,
+            _ => Subject::Auto,
         };
         if cutout.subject == subject {
             return;
         }
         self.apply(Command::SetClipCutout {
-            clip_id: id,
-            cutout: Some(model::Cutout { subject, ..cutout }),
+            item,
+            cutout: Some(Cutout { subject, ..cutout }),
         });
     }
 
@@ -969,15 +989,18 @@ impl Studio {
         let Some(id) = self.sole_selection() else {
             return;
         };
-        let Some(cutout) = self.clip(&id).and_then(|clip| clip.cutout.clone()) else {
+        let Some(item) = doc_view::parse::<ItemId>(&id) else {
+            return;
+        };
+        let Some(cutout) = self.clip(&id).and_then(|clip| clip.picture.cutout.clone()) else {
             return;
         };
         if cutout.strokes.is_empty() {
             return;
         }
         self.apply(Command::SetClipCutout {
-            clip_id: id,
-            cutout: Some(model::Cutout {
+            item,
+            cutout: Some(Cutout {
                 strokes: Vec::new(),
                 ..cutout
             }),
@@ -989,7 +1012,7 @@ impl Studio {
     }
 
     pub fn cutout_size(&mut self, size: f32) {
-        self.brush_size = f64::from(size).clamp(model::MIN_BRUSH, model::MAX_BRUSH);
+        self.brush_size = f64::from(size).clamp(MIN_BRUSH, MAX_BRUSH);
     }
 
     pub fn cutout_painting(&mut self, on: bool) {
@@ -1004,30 +1027,31 @@ impl Studio {
 
     /// The picture a press on the stage would paint: the one selected clip,
     /// under the playhead, with a custom cutout, while painting is on.
-    pub(super) fn paint_target(&self) -> Option<Clip> {
+    pub(super) fn paint_target(&self) -> Option<&Item> {
         if !self.painting {
             return None;
         }
         let id = self.sole_selection()?;
         let clip = self.clip(&id)?;
         let custom = clip
+            .picture
             .cutout
             .as_ref()
-            .is_some_and(|cutout| cutout.mode == model::CutoutMode::Custom);
-        if !custom || !clip.kind.is_visual() || self.locked(&clip.track_id) {
+            .is_some_and(|cutout| cutout.mode == CutoutMode::Custom);
+        if !custom || !self.kind(clip).is_visual() || self.lane_locked(clip.lane) {
             return None;
         }
         self.stage_clips()
             .into_iter()
-            .any(|shown| shown.id == clip.id)
-            .then(|| clip.clone())
+            .any(|(shown, _)| shown == id)
+            .then_some(clip)
     }
 
     /// Where a stage point lands in the source picture, in the fractions a
     /// stroke is stored in: the footprint's turn undone, then the crop and
     /// the flips, the same way a decoded pixel finds its mask, then a
     /// stabilized clip's correction at the playhead.
-    pub(super) fn stage_to_source(&self, clip: &Clip, x: f64, y: f64) -> [f64; 2] {
+    pub(super) fn stage_to_source(&self, clip: &Item, x: f64, y: f64) -> [f64; 2] {
         let footprint = self.footprint(clip);
         let (width, height) = self.output_size();
         let (width, height) = (f64::from(width.max(1)), f64::from(height.max(1)));
@@ -1040,6 +1064,7 @@ impl Studio {
         let py = down / (footprint.h * height).max(1e-6) + 0.5;
         let mapping = concat_vision::Mapping {
             crop: clip
+                .picture
                 .crop
                 .map(|crop| {
                     [
@@ -1050,8 +1075,8 @@ impl Studio {
                     ]
                 })
                 .unwrap_or([0.0; 4]),
-            flip_h: clip.flip_h,
-            flip_v: clip.flip_v,
+            flip_h: clip.picture.flip_h,
+            flip_v: clip.picture.flip_v,
         };
         let (u, v) = mapping.source_of(px as f32, py as f32);
         let (u, v) = (f64::from(u), f64::from(v));

@@ -12,8 +12,8 @@ name: Build app
 # Installers and binaries only: the program is not shipped as an archive
 # of a folder to unpack, so what a person downloads is what they run.
 #
-# Reusable: release.yml calls it on every tag. It is the one place the
-# build environment is described:
+# Reusable: release.yml calls it on every tag, and nightly.yml on main
+# once a night. It is the one place the build environment is described:
 #
 # - The engine links FFmpeg and compiles whisper.cpp in, so a build needs the
 #   FFmpeg 7+ development libraries (headers and import libraries), cmake, a
@@ -21,7 +21,8 @@ name: Build app
 # - FFmpeg is LGPL everywhere, with nothing GPL in it: Concat encodes H.264,
 #   HEVC and AAC on the platform's own encoders. On macOS it is built here
 #   from source (src/scripts/ffmpeg-macos.sh) against Homebrew's BSD-licensed
-#   VP9, AV1 and Opus libraries, and travels with the app: the dylibs are
+#   VP9, AV1 and Opus libraries - for Intel Macs once and for all, by
+#   ffmpeg-intel-mac.yml - and travels with the app: the dylibs are
 #   copied into the bundle and the binary's load paths rewritten, so the
 #   .dmg runs on a Mac with nothing installed. Windows and Linux use a BtbN
 #   `lgpl-shared` build - headers, import libraries and runtime libraries in
@@ -44,7 +45,17 @@ name: Build app
 #
 # The six targets are a matrix so one fails without taking the rest down;
 # `fail-fast` is off for the same reason.
+#
+# Started by hand as well, on any ref: every bundle built and started,
+# the export run included, without a tag or a release. Its bundles stay
+# artifacts of the run; nothing is published.
 on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The ref to build (main when empty)
+        type: string
+        default: ""
   workflow_call:
     inputs:
       ref:
@@ -202,6 +213,13 @@ jobs:
       # answer - built for Haswell outright - is kept for a target that
       # only runs on AVX2 machines.
       GGML_BACKEND_DL: ${{ matrix.ggml == 'variants' && 'ON' || 'OFF' }}
+      # whisper on the GPU on Windows: ggml's Vulkan backend, one more
+      # module beside the CPU ones (ggml-vulkan.dll). ggml loads it with
+      # the rest and registers a GPU only where the driver's Vulkan
+      # loader is there and a device answers; anywhere else the module
+      # does not load, or finds nothing, and whisper runs on the CPU
+      # modules as before (concat-speech's `whisper_gpu` logs which).
+      GGML_VULKAN: ${{ matrix.platform == 'windows' && matrix.ggml == 'variants' && 'ON' || 'OFF' }}
       GGML_CPU_ALL_VARIANTS: ${{ matrix.ggml == 'variants' && 'ON' || 'OFF' }}
       GGML_AVX2: ${{ matrix.ggml == 'haswell' && 'ON' || 'OFF' }}
       GGML_FMA: ${{ matrix.ggml == 'haswell' && 'ON' || 'OFF' }}
@@ -276,10 +294,9 @@ jobs:
         run: |
           set -euo pipefail
           stem="onnxruntime-linux-${{ matrix.ort }}-$ORT_VERSION"
-          scripts/ci/fetch.sh "onnxruntime-linux-${{ matrix.ort }}" onnxruntime.tgz
-          tar -xzf onnxruntime.tgz
+          scripts/ci/onnxruntime.sh "linux-${{ matrix.ort }}"
           test -f "$stem/lib/libonnxruntime.so.$ORT_VERSION"
-          # The tarball carries the soname and the full version; the linker
+          # The layout carries the soname and the full version; the linker
           # asks for the bare name.
           ln -sf "libonnxruntime.so.$ORT_VERSION" "$stem/lib/libonnxruntime.so"
           {
@@ -299,25 +316,44 @@ jobs:
       # The build is cached by the script and by the versions of the
       # libraries it links, so a Homebrew update rebuilds it rather than
       # leaving it pointing at a library that is gone.
+      #
+      # That is Apple silicon. Homebrew builds no packages for Intel Macs
+      # any more, so there the libraries and FFmpeg come ready made, built
+      # by ffmpeg-intel-mac.yml and pinned in deps.lock like the other
+      # platforms' - unpacked where they were built, since each carries its
+      # full path. dylibbundler still has a package; nothing the runner
+      # already has is upgraded, which would compile it.
+      - name: FFmpeg (Intel macOS)
+        if: matrix.platform == 'macos' && matrix.arch == 'x86_64'
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          set -euo pipefail
+          brew install dylibbundler
+          scripts/ci/fetch.sh ffmpeg-macos-x86_64 "$RUNNER_TEMP/ffmpeg.tar.xz"
+          sudo tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C /opt
+          cat /opt/concat-ffmpeg/README.txt
+          echo "FFMPEG_DIR=/opt/concat-ffmpeg" >> "$GITHUB_ENV"
       - name: Codec libraries (macOS)
         id: codecs
-        if: matrix.platform == 'macos'
+        if: matrix.platform == 'macos' && matrix.arch == 'arm64'
         run: |
           set -euo pipefail
           brew install cmake dylibbundler pkgconf nasm libvpx svt-av1 opus dav1d
           echo "versions=$(brew list --versions libvpx svt-av1 opus dav1d | shasum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: FFmpeg for macOS (cached)
         id: ffmpeg-macos
-        if: matrix.platform == 'macos'
+        if: matrix.platform == 'macos' && matrix.arch == 'arm64'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src/vendor/ffmpeg/macos
           key: ffmpeg-macos-${{ matrix.arch }}-${{ hashFiles('src/scripts/ffmpeg-macos.sh') }}-${{ steps.codecs.outputs.versions }}
       - name: FFmpeg for macOS
-        if: matrix.platform == 'macos' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
+        if: matrix.platform == 'macos' && matrix.arch == 'arm64' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
         run: src/scripts/ffmpeg-macos.sh
       - name: FFmpeg for macOS (save)
-        if: matrix.platform == 'macos' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
+        if: matrix.platform == 'macos' && matrix.arch == 'arm64' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src/vendor/ffmpeg/macos
@@ -326,7 +362,9 @@ jobs:
         if: matrix.platform == 'macos'
         run: |
           set -euo pipefail
-          echo "FFMPEG_DIR=$PWD/src/vendor/ffmpeg/macos" >> "$GITHUB_ENV"
+          if [ -z "${FFMPEG_DIR:-}" ]; then
+            echo "FFMPEG_DIR=$PWD/src/vendor/ffmpeg/macos" >> "$GITHUB_ENV"
+          fi
           # ggml's Metal code asks `@available(macOS 15, *)` before using
           # residency sets. Below that deployment target the question is
           # answered at run time by ___isPlatformVersionAtLeast, which lives
@@ -349,8 +387,7 @@ jobs:
         run: |
           set -euo pipefail
           stem="onnxruntime-osx-x86_64-$ORT_INTEL_MAC_VERSION"
-          scripts/ci/fetch.sh onnxruntime-osx-x86_64 onnxruntime.tgz
-          tar -xzf onnxruntime.tgz
+          scripts/ci/onnxruntime.sh osx-x86_64
           test -f "$stem/lib/libonnxruntime.$ORT_INTEL_MAC_VERSION.dylib"
           echo "ORT_MAC_DYLIB=$PWD/$stem/lib/libonnxruntime.$ORT_INTEL_MAC_VERSION.dylib" >> "$GITHUB_ENV"
 
@@ -455,14 +492,31 @@ jobs:
       #
       # The DLL's folder goes on the path too, so anything the build runs
       # that links it (a build script's helper, say) finds it.
+      # The Vulkan SDK for whisper's Vulkan backend: headers, vulkan-1.lib
+      # and glslc, which compiles its shaders. LunarG's installer, pinned
+      # in deps.lock, installed silently; build time only.
+      - name: Vulkan SDK (Windows)
+        if: matrix.platform == 'windows' && matrix.ggml == 'variants'
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh vulkan-sdk-win64 vulkan-sdk.exe
+          if ($LASTEXITCODE -ne 0) { throw "the Vulkan SDK download failed" }
+          Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install"
+          if (-not (Test-Path C:\VulkanSDK\Bin\glslc.exe)) { throw "the Vulkan SDK did not install to C:\VulkanSDK" }
+          if (-not (Test-Path C:\VulkanSDK\Lib\vulkan-1.lib)) { throw "the Vulkan SDK has no vulkan-1.lib" }
+          Remove-Item vulkan-sdk.exe -ErrorAction SilentlyContinue
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
       - name: ONNX Runtime (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh "onnxruntime-${{ matrix.ort }}" onnxruntime.zip
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/onnxruntime.sh "${{ matrix.ort }}"
           if ($LASTEXITCODE -ne 0) { throw "the ONNX Runtime download failed" }
-          Expand-Archive onnxruntime.zip -DestinationPath .
           $dir = "$PWD\onnxruntime-${{ matrix.ort }}-$env:ORT_VERSION"
           if (-not (Test-Path "$dir\lib\onnxruntime.lib")) { throw "$dir\lib\onnxruntime.lib is not there" }
           if (-not (Test-Path "$dir\lib\onnxruntime.dll")) { throw "$dir\lib\onnxruntime.dll is not there" }
@@ -471,17 +525,69 @@ jobs:
           "ORT_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$dir\lib" | Out-File -FilePath $env:GITHUB_PATH -Append
 
+      # ggml's Vulkan shader generator is a CMake project built inside
+      # whisper-rs-sys's build, and MSBuild's paths for it run 274
+      # characters deep under D:\a\Concat\Concat\src\target - past the
+      # 260 cl and its file tracker take ("Cannot open compiler generated
+      # file", FTK1011). T:\ names the same folder, so cargo builds there
+      # in 27 fewer characters while the cache and the stage steps go on
+      # reading src\target.
+      - name: A short path to target (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force src\target | Out-Null
+          subst T: "$PWD\src\target"
+          if (-not (Test-Path T:\)) { throw "subst did not map T: to src\target" }
+          "CARGO_TARGET_DIR=T:\" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       # ── Build ──────────────────────────────────────────────────────────
       # The cache comes after the environment is set, not before: its key
       # is made from the compiler and linker variables in force (RUSTFLAGS,
       # CC, CXX, CMAKE_*, and GGML_* and ORT_* added to the default set),
       # so a change to any of them is a new key rather than a stale
       # target/ served under the old one.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src
           key: ${{ matrix.target }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST GGML ORT
+          # The repository's caches share 10 GB, and CI's and the phones'
+          # fill it. Five targets saved every night would push those out,
+          # and slow down every push to main for the sake of the night.
+          save-if: ${{ github.workflow != 'Nightly installers' }}
+
+      # Compiling the window's crate takes about 20 GB at its peak - measured,
+      # 14 GB before any code is generated and 20 GB as the units are handed
+      # to LLVM - and the final whole-program pass 15 GB. A Linux runner has
+      # 16: in v0.2.13 (run 45950986572) the arm64 runner was killed
+      # mid-compile and the x86_64 build did not finish either. The swap
+      # file is the margin, without changing anything that is built. A
+      # macOS runner grows its own swap, and Windows its page file.
+      - name: Room for the build's peak memory (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          avail_gb() { echo $(( $(df --output=avail -k "$1" | tail -1) / 1024 / 1024 )); }
+          free -h
+          df -h / /mnt 2>/dev/null || df -h /
+          # On the second disk when the runner has one with more room;
+          # beside the build otherwise, leaving it 16 GB to build in.
+          dir=/
+          reserve=16
+          if [ -d /mnt ] && [ "$(avail_gb /mnt)" -gt "$(avail_gb /)" ]; then dir=/mnt; reserve=2; fi
+          size=$(( $(avail_gb "$dir") - reserve ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -lt 8 ]; then
+            echo "no room for a swap file: $(avail_gb "$dir") GB free on $dir" >&2
+            exit 1
+          fi
+          sudo fallocate -l "${size}G" "$dir/build.swap"
+          sudo chmod 600 "$dir/build.swap"
+          sudo mkswap "$dir/build.swap" >/dev/null
+          sudo swapon "$dir/build.swap"
+          free -h
 
       # The shipping profile: fat LTO, panic=abort, stripped. See the
       # workspace Cargo.toml for what each knob costs.
@@ -490,9 +596,13 @@ jobs:
       # read, but the step summary is public - so on failure the tail of the
       # build goes there, and a red run explains itself to anyone.
       - name: Build
-        # An Intel Mac runner is the slow one: its release build ran past
-        # sixty minutes in v0.2.7-rc.1.
-        timeout-minutes: ${{ matrix.platform == 'macos' && matrix.arch == 'x86_64' && 100 || 60 }}
+        # A hundred minutes everywhere. The Mac runners have three cores
+        # and 7 GB for a window whose generated UI takes far more than that
+        # to compile: the Intel build ran past sixty minutes in v0.2.7-rc.1,
+        # and the Apple silicon one took 57 in v0.2.9 and timed out at sixty
+        # in v0.2.10 (run 42935189370). The Linux ones now compile it partly
+        # out of swap (see the step above).
+        timeout-minutes: 100
         shell: bash
         working-directory: src
         run: |
@@ -575,7 +685,8 @@ jobs:
 
           # Nothing outside the bundle may remain: a load path into
           # Homebrew would break on a Mac without it.
-          if otool -L "$app/Contents/MacOS/concat" | grep -E '/opt/homebrew|/usr/local' ; then
+          if otool -L "$app/Contents/MacOS/concat" "$app"/Contents/Frameworks/*.dylib |
+              grep -E '^[[:space:]]+(/opt/|/usr/local/|/Users/)' ; then
             echo "the binary still loads libraries from outside the bundle" >&2
             exit 1
           fi
@@ -596,9 +707,9 @@ jobs:
           fi
 
           # Every library in the bundle against the floor it declares. A
-          # warning for now: FFmpeg is built here for the floor, but the
-          # codec libraries it links are Homebrew's, built for the runner's
-          # macOS. ONNX Runtime is listed apart, with the macOS it
+          # warning for now: FFmpeg is built here for the floor, but on Apple
+          # silicon the codec libraries it links are Homebrew's, built for
+          # the runner's macOS. ONNX Runtime is listed apart, with the macOS it
           # needs: the app reads that same field before loading it, and on
           # an older one the AI features say so instead.
           scripts/ci/check-min-os.sh "$app" "$MACOSX_DEPLOYMENT_TARGET" ${lazy[@]+"${lazy[@]}"}
@@ -649,7 +760,20 @@ jobs:
             codesign --force --deep -s - "$app"
           fi
 
-          hdiutil create -volname Concat -srcfolder "$app" -ov -format UDZO "$dmg"
+          # hdiutil on GitHub's macOS runners sometimes finds the image
+          # "Resource busy" - Spotlight or XProtect still on the folder - and
+          # that failed a whole bundle run. Tried again, a few seconds apart.
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname Concat -srcfolder "$app" -ov -format UDZO "$dmg"; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              echo "::error::hdiutil could not make $dmg after $attempt tries"
+              exit 1
+            fi
+            echo "hdiutil failed (try $attempt); again in $((attempt * 5)) s"
+            sleep $((attempt * 5))
+          done
 
           if [ -n "${APPLE_ID}" ] && [ -n "${TEAM_ID}" ] && [ -n "${APP_PASSWORD}" ] && [ -n "${IDENTITY}" ]; then
             codesign --force --timestamp -s "$IDENTITY" "$dmg"
@@ -690,6 +814,9 @@ jobs:
           # profile. In lib/ the rpath finds the libraries and
           # concat-speech's `cpu_backend` the modules.
           if [ "${{ matrix.ggml }}" = variants ]; then
+            # Newest first by time, which find does not sort by; the names
+            # are cargo's hashed folders, plain letters and digits.
+            # shellcheck disable=SC2012
             out=$(ls -dt "src/target/${{ matrix.target }}/app/build"/whisper-rs-sys-*/out/bin | head -1)
             out=${out%/bin}
             echo "whisper's build: $out"
@@ -935,6 +1062,7 @@ jobs:
             foreach ($module in "x64", "sandybridge", "haswell") {
               if (-not (Test-Path "$dir\ggml-cpu-$module.dll")) { throw "ggml-cpu-$module.dll is missing from the build" }
             }
+            if (-not (Test-Path "$dir\ggml-vulkan.dll")) { throw "ggml-vulkan.dll is missing from the build" }
           }
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $dir
           # The Visual C++ runtime DLLs anything in the folder imports, from
@@ -1118,3 +1246,6 @@ jobs:
           name: Concat-${{ matrix.platform }}-${{ matrix.arch }}
           path: stage/*
           if-no-files-found: error
+          # A night's bundles are out of date in days; 0 is the
+          # repository's own limit, for every other run.
+          retention-days: ${{ github.workflow == 'Nightly installers' && 7 || 0 }}

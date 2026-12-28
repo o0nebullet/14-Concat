@@ -39,12 +39,24 @@ use crate::feed;
 use crate::ffi;
 use crate::hardware::{self, Device, HwDevice, HwPolicy, Seat};
 
+/// The threads a reader's codec runs on a hwaccel device: what the caller
+/// asked for, but never more than [`hardware::DEVICE_FRAME_THREADS`], and
+/// that many where it left the count to the codec (zero), which would be
+/// one a core.
+fn device_threads(options: &DecodeOptions) -> u16 {
+    match options.threads {
+        0 => hardware::DEVICE_FRAME_THREADS,
+        asked => asked.min(hardware::DEVICE_FRAME_THREADS),
+    }
+}
+
 /// How [`Decoder::open_codec`] opens the codec.
 enum Codec<'a> {
     /// libavcodec's own decoder for the stream, on the CPU.
     Software,
-    /// libavcodec's own decoder, with this hwaccel device attached.
-    On(&'a Device),
+    /// libavcodec's own decoder, with this hwaccel device attached and the
+    /// card's memory its pictures will hold already charged.
+    On(&'a Device, hardware::Charge),
     /// A decoder by name in place of the built-in one: the platform's
     /// decoder wrapped as a codec, MediaCodec's.
     Named(&'static str),
@@ -53,8 +65,13 @@ enum Codec<'a> {
 /// Where a reader's codec runs when it is not plain software.
 enum OnChip {
     /// A hwaccel: frames arrive in the device's memory, in this format,
-    /// and are copied back.
-    Accel(HwDevice, Pixel),
+    /// and are copied back. Holds the card's memory its pictures take for
+    /// as long as it lasts; see [`hardware::surface_bytes`].
+    Accel {
+        device: HwDevice,
+        format: Pixel,
+        _charge: hardware::Charge,
+    },
     /// The platform's own decoder behind a codec of its own: frames arrive
     /// in memory already. Holds its seat on the chip for as long as it
     /// lasts; see [`hardware::MEDIACODEC_READERS`].
@@ -64,7 +81,7 @@ enum OnChip {
 impl OnChip {
     fn device(&self) -> HwDevice {
         match self {
-            OnChip::Accel(device, _) | OnChip::Wrapped { device, .. } => *device,
+            OnChip::Accel { device, .. } | OnChip::Wrapped { device, .. } => *device,
         }
     }
 }
@@ -143,6 +160,12 @@ pub struct DecodeOptions {
     /// decoded frame. Never for anything a person will watch or export: the
     /// frame is near the instant, not at it.
     pub keyframes_only: bool,
+    /// A picture for a glance - a filmstrip tile a few dozen pixels high -
+    /// where being a frame or two away from the instant and a little
+    /// blocky are invisible: the codec skips its deblocking and the frames
+    /// no other frame is built from. A 4K H.264 strip read through took
+    /// half the CPU so (11.4 s against 22.5) and a fifth less time.
+    pub glance: bool,
     /// Threads the codec may use, or zero to let it count the cores.
     ///
     /// Zero for anything a person is waiting on: a scrub wants its frame
@@ -220,6 +243,12 @@ impl DecodeOptions {
     /// Decodes keyframes only. See [`DecodeOptions::keyframes_only`].
     pub fn nearest_keyframes(mut self) -> Self {
         self.keyframes_only = true;
+        self
+    }
+
+    /// Decodes for a glance. See [`DecodeOptions::glance`].
+    pub fn at_a_glance(mut self) -> Self {
+        self.glance = true;
         self
     }
 
@@ -402,7 +431,8 @@ impl ColorRange {
 
 /// How a stream says its colour is encoded: the tags in its container,
 /// as libavcodec reads them. Unspecified where it says nothing, which is
-/// most SD and a lot of HD, and then it is taken for BT.709.
+/// most SD and a lot of HD; the matrix is then read off the picture, see
+/// `unsaid_matrix`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ColorSignal {
     /// The gamut.
@@ -421,6 +451,34 @@ pub struct ColorSignal {
 }
 
 impl ColorSignal {
+    /// The matrix of a picture whose file names none, as players take it:
+    /// BT.709 for HD video, whichever way up it was shot, and Rec. 2020's
+    /// for a picture in that gamut. Unspecified for the rest, which
+    /// swscale reads as BT.601: that is what SD is, and what a still is
+    /// at any size, since the picture formats were defined on it.
+    fn unsaid_matrix(
+        &self,
+        codec: ffmpeg::codec::Id,
+        pixel: Pixel,
+        still: bool,
+        (width, height): (u32, u32),
+    ) -> ffmpeg::color::Space {
+        use ffmpeg::{codec::Id, color::Space};
+        // SAFETY: a descriptor points into libavutil's static table.
+        let rgb = pixel.descriptor().is_some_and(|descriptor| unsafe {
+            (*descriptor.as_ptr()).flags & ffmpeg::sys::AV_PIX_FMT_FLAG_RGB as u64 != 0
+        });
+        if rgb || still || matches!(codec, Id::MJPEG | Id::WEBP) {
+            Space::Unspecified
+        } else if self.is_wide() {
+            Space::BT2020NCL
+        } else if width >= 1280 || height > 576 {
+            Space::BT709
+        } else {
+            Space::Unspecified
+        }
+    }
+
     /// Whether the picture is outside BT.709 as the engine works in it:
     /// an HDR transfer, or the BT.2020 gamut. Both need converting on
     /// the way in, or they arrive flat, dim and the wrong colour - the
@@ -532,6 +590,7 @@ fn video_filter(
     width: u32,
     height: u32,
     color: Option<&ColorSignal>,
+    resized: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(turn) = ffi::rotation_filters(rotation) {
@@ -557,7 +616,19 @@ fn video_filter(
         }
         _ => String::new(),
     };
-    parts.push(format!("scale={width}:{height}:flags=bilinear{convert}"));
+    // swscale's quick way from YUV to RGB rounds down where it also resizes:
+    // white came out as 253 and every colour two or three steps dark
+    // (#1137). Asked to be exact it is not, at a third more time at 1080p
+    // and below. At the picture's own size the quick way is right, and
+    // three times as fast.
+    let exact = if resized && !color.is_some_and(ColorSignal::is_wide) {
+        "+accurate_rnd+full_chroma_int"
+    } else {
+        ""
+    };
+    parts.push(format!(
+        "scale={width}:{height}:flags=bilinear{exact}{convert}"
+    ));
     if let Some(chain) = &options.filter_chain {
         parts.push(chain.clone());
         parts.push(format!("scale={width}:{height}:flags=bilinear"));
@@ -611,6 +682,8 @@ struct Landing {
 struct Source {
     frame: Video,
     pts: Option<Rational>,
+    /// How long the picture lasts, as the stream says, where it says.
+    lasts: Option<Rational>,
 }
 
 /// Decodes a file through libavcodec and libavfilter.
@@ -688,7 +761,7 @@ impl Decoder {
         // An SVG is read as its drawing, which FFmpeg can open; see svg.rs.
         let drawn = crate::svg::readable(path.as_ref())?;
         let path = drawn.as_path();
-        let input = ffmpeg::format::input(path).map_err(|error| ffi::fail("open", path, error))?;
+        let input = crate::ffi::open_file(path).map_err(|error| ffi::fail("open", path, error))?;
         let stream = input
             .streams()
             .best(ffmpeg::media::Type::Video)
@@ -787,16 +860,44 @@ impl Decoder {
             }
             (None, Some(device)) => match hardware::device(device) {
                 Some(device) => {
-                    match Self::open_codec(path, &stream, options, Codec::On(&device)) {
-                        Ok(opened) => opened,
-                        Err(error) => {
-                            hardware::note_fallback(
-                                device.kind(),
-                                "open the decoder",
-                                &error.to_string(),
-                            );
-                            software()?
-                        }
+                    // What its pictures will hold on the card, charged
+                    // before it opens: past the decoders' share, this
+                    // reader decodes on the CPU (#873).
+                    // SAFETY: the stream's codec parameters; plain fields.
+                    let coded = unsafe {
+                        let raw = stream.parameters().as_ptr();
+                        ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
+                    };
+                    let frame_threads = if options.keyframes_only {
+                        0
+                    } else {
+                        device_threads(options)
+                    };
+                    let bytes = hardware::surface_bytes(
+                        device.kind(),
+                        codec,
+                        coded,
+                        hardware::deep(format),
+                        frame_threads,
+                    );
+                    match hardware::charge(bytes) {
+                        Some(charge) => match Self::open_codec(
+                            path,
+                            &stream,
+                            options,
+                            Codec::On(&device, charge),
+                        ) {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                hardware::note_fallback(
+                                    device.kind(),
+                                    "open the decoder",
+                                    &error.to_string(),
+                                );
+                                software()?
+                            }
+                        },
+                        None => software()?,
                     }
                 }
                 None => software()?,
@@ -821,7 +922,7 @@ impl Decoder {
             )
         };
         let implied = options.color_range.is_none() && tagged == ffmpeg::color::Range::Unspecified;
-        let color = ColorSignal {
+        let mut color = ColorSignal {
             primaries,
             transfer,
             matrix,
@@ -832,6 +933,10 @@ impl Decoder {
             },
             implied,
         };
+        if color.matrix == ffmpeg::color::Space::Unspecified {
+            let still = stream.frames() == 1;
+            color.matrix = color.unsaid_matrix(codec, format, still, coded);
+        }
 
         let (width, height) = match options.size {
             Some(size) => size,
@@ -892,37 +997,19 @@ impl Decoder {
     ) -> Result<(decoder::Video, Option<OnChip>)> {
         let mut context = ffmpeg::codec::Context::from_parameters(stream.parameters())
             .map_err(|error| ffi::fail("codec parameters", path, error))?;
-        // Every core. libavcodec's API opens a decoder on one thread unless
-        // told otherwise (the `ffmpeg` tool turns threads on for itself), and
-        // a seek decodes every frame from the keyframe before it: on one
-        // thread a 4K H.264 file decoded at about 87 frames a second, and a
-        // scrub waited 400 ms for its frame. Frame threads for that walk,
-        // slice threads for files cut into slices; zero lets the codec
-        // count, and a caller working in the background says how many.
-        // Keyframes only, no frame threads: they hold each picture back
-        // until every thread has a packet, and with the frames between
-        // skipped that is a keyframe a thread - the next ten of them read,
-        // and decoded, before the one sought came out. A scrub's keyframe
-        // of a 4K file with one every four seconds took up to 260 ms so.
-        // SAFETY: the context is not opened yet, which is when threading is
-        // set, and both fields are plain integers.
-        unsafe {
-            let raw = context.as_mut_ptr();
-            (*raw).thread_type = if options.keyframes_only {
-                ffmpeg::sys::FF_THREAD_SLICE
-            } else {
-                ffmpeg::sys::FF_THREAD_FRAME | ffmpeg::sys::FF_THREAD_SLICE
-            };
-            (*raw).thread_count = i32::from(options.threads);
-        }
         let (accelerated, named) = match codec {
             Codec::Software => (None, None),
-            Codec::On(device) => (
-                device
-                    .attach(&mut context)
-                    .map(|format| OnChip::Accel(device.kind(), format)),
-                None,
-            ),
+            Codec::On(device, charge) => match device.attach(&mut context) {
+                Some((format, found)) => (
+                    Some(OnChip::Accel {
+                        device: device.kind(),
+                        format,
+                        _charge: charge,
+                    }),
+                    Some(found),
+                ),
+                None => (None, None),
+            },
             Codec::Named(name) => {
                 let found = decoder::find_by_name(name).ok_or_else(|| Error::Missing {
                     what: "decoder",
@@ -939,6 +1026,43 @@ impl Decoder {
                 (None, Some(found))
             }
         };
+        // Every core. libavcodec's API opens a decoder on one thread unless
+        // told otherwise (the `ffmpeg` tool turns threads on for itself), and
+        // a seek decodes every frame from the keyframe before it: on one
+        // thread a 4K H.264 file decoded at about 87 frames a second, and a
+        // scrub waited 400 ms for its frame. Frame threads for that walk,
+        // slice threads for files cut into slices; zero lets the codec
+        // count, and a caller working in the background says how many.
+        // Keyframes only, no frame threads: they hold each picture back
+        // until every thread has a packet, and with the frames between
+        // skipped that is a keyframe a thread - the next ten of them read,
+        // and decoded, before the one sought came out. A scrub's keyframe
+        // of a 4K file with one every four seconds took up to 260 ms so.
+        // On a hwaccel device the chip decodes and the threads only queue
+        // its work, while each frame thread is a picture more on the card:
+        // see `hardware::DEVICE_FRAME_THREADS`.
+        // Only once the device has taken the codec: one it has no decoder
+        // for leaves the codec in software, on every thread asked for.
+        let threads = match accelerated {
+            Some(OnChip::Accel { .. }) => device_threads(options),
+            _ => options.threads,
+        };
+        // SAFETY: the context is not opened yet, which is when threading is
+        // set, and both fields are plain integers.
+        unsafe {
+            let raw = context.as_mut_ptr();
+            (*raw).thread_type = if options.keyframes_only {
+                ffmpeg::sys::FF_THREAD_SLICE
+            } else {
+                ffmpeg::sys::FF_THREAD_FRAME | ffmpeg::sys::FF_THREAD_SLICE
+            };
+            (*raw).thread_count = i32::from(threads);
+            if options.glance {
+                (*raw).skip_loop_filter = ffmpeg::sys::AVDiscard::ALL;
+                (*raw).skip_frame = ffmpeg::sys::AVDiscard::NONREF;
+            }
+        }
+        ffi::begin();
         let opened = match named {
             Some(found) => context
                 .decoder()
@@ -946,7 +1070,7 @@ impl Decoder {
                 .and_then(|opened| opened.video()),
             None => context.decoder().video(),
         };
-        let mut decoder = opened.map_err(|error| ffi::fail("open decoder", path, error))?;
+        let mut decoder = opened.map_err(|error| ffi::fail_said("open decoder", path, error))?;
         if options.keyframes_only {
             decoder.skip_frame(ffmpeg::Discard::NonKey);
         }
@@ -964,6 +1088,22 @@ impl Decoder {
     /// it declined the device for this stream.
     pub fn hardware(&self) -> Option<HwDevice> {
         self.hardware.as_ref().map(OnChip::device)
+    }
+
+    /// The threads the codec was opened on, as libavcodec holds them.
+    #[cfg(test)]
+    fn codec_threads(&self) -> i32 {
+        // SAFETY: an open codec context this reader owns; a plain field.
+        unsafe { (*self.decoder.as_ptr()).thread_count }
+    }
+
+    /// The decoder libavcodec is running, by its own name: `h264`,
+    /// `libdav1d`, `libvpx-vp9`, `hevc_mediacodec`. Under a hwaccel it is
+    /// the codec's own decoder; [`Decoder::hardware`] says where it runs.
+    pub fn codec_name(&self) -> String {
+        self.decoder
+            .codec()
+            .map_or_else(|| "unknown".to_owned(), |codec| codec.name().to_owned())
     }
 
     /// Reopens the codec in software and carries on from `from`: the frame
@@ -1210,7 +1350,11 @@ impl Decoder {
                         feed::Stall::Receive(error) => ("decode a frame", error.to_string()),
                         _ => ("keep decoding", "it stopped taking packets".to_owned()),
                     };
-                    hardware::note_fallback(device, stage, &detail);
+                    if self.last_pts.is_none() && self.decoder.id() == ffmpeg::codec::Id::AV1 {
+                        hardware::note_no_av1();
+                    } else {
+                        hardware::note_fallback(device, stage, &detail);
+                    }
                     self.resume_in_software(self.last_pts, self.last_pts.is_some())?;
                     continue;
                 }
@@ -1265,7 +1409,12 @@ impl Decoder {
             {
                 continue;
             }
-            if let Some(&OnChip::Accel(device, format)) = self.hardware.as_ref() {
+            // Read before the picture is copied off a device: the copy
+            // carries the pixels, not the stream's timing.
+            // SAFETY: a frame this reader owns; a plain field read.
+            let lasts = ffi::seconds(unsafe { (*frame.as_ptr()).duration }, self.time_base)
+                .filter(|lasts| *lasts > Rational::ZERO);
+            if let Some(&OnChip::Accel { device, format, .. }) = self.hardware.as_ref() {
                 if frame.format() == format {
                     frame = match hardware::download(&frame) {
                         Ok(copy) => copy,
@@ -1282,24 +1431,25 @@ impl Decoder {
                 } else {
                     // The codec set the device up for this stream and the
                     // device said no, so the codec went on in software by
-                    // itself; the frames are fine.
+                    // itself. The frames are fine, but it runs on the few
+                    // threads a device reader is given: it opens again in
+                    // software, on all of them, at this frame.
                     hardware::note_fallback(
                         device,
                         "take this stream",
                         "the codec decoded it in software",
                     );
-                    self.hardware = None;
+                    self.resume_in_software(pts, false)?;
+                    continue;
                 }
             }
-            // FFmpeg's ProRes decoder reads the picture's matrix into the
-            // stream and leaves every frame it makes untagged, and swscale
-            // then reads BT.601 into what is a BT.709 picture: a ProRes
-            // 4444 overlay's reds came back orange. Its frames are given
-            // the stream's matrix where they say none. Only ProRes: the
-            // other decoders tag their frames as their streams are tagged.
-            if self.decoder.id() == ffmpeg::codec::Id::PRORES
-                && self.color.matrix != ffmpeg::color::Space::Unspecified
-            {
+            // swscale reads a frame that names no matrix as BT.601, at any
+            // size: reds in an untagged HD file came out dark (#1149). So a
+            // frame that says nothing is given the stream's matrix, tagged
+            // or worked out as it opened. FFmpeg's ProRes decoder needs it
+            // for tagged files too: it reads the matrix into the stream and
+            // leaves every frame it makes without.
+            if self.color.matrix != ffmpeg::color::Space::Unspecified {
                 // SAFETY: a frame this reader owns; the matrix is a plain
                 // field the filtergraph reads with the picture.
                 unsafe {
@@ -1312,7 +1462,7 @@ impl Decoder {
             self.discard_before = None;
             self.discard_through = None;
             self.last_pts = pts;
-            return Ok(Some(Source { frame, pts }));
+            return Ok(Some(Source { frame, pts, lasts }));
         }
     }
 
@@ -1369,6 +1519,7 @@ impl Decoder {
     }
 
     fn build_graph(&self, format: Pixel, width: u32, height: u32) -> Result<filter::Graph> {
+        ffi::begin();
         let mut graph = filter::Graph::new();
         let args = format!(
             "video_size={width}x{height}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
@@ -1386,29 +1537,36 @@ impl Decoder {
                 "in",
                 &args,
             )
-            .map_err(|error| ffi::fail("buffer source", &self.path, error))?;
+            .map_err(|error| ffi::fail_said("buffer source", &self.path, error))?;
         graph
             .add(
                 &filter::find("buffersink").ok_or_else(|| missing("buffersink"))?,
                 "out",
                 "",
             )
-            .map_err(|error| ffi::fail("buffer sink", &self.path, error))?;
+            .map_err(|error| ffi::fail_said("buffer sink", &self.path, error))?;
+        // The picture's own size, as it stands once turned.
+        let shown = if self.rotation.rem_euclid(180) == 90 {
+            (height, width)
+        } else {
+            (width, height)
+        };
         let spec = video_filter(
             self.rotation,
             &self.options,
             self.width,
             self.height,
             Some(&self.color),
+            shown != (self.width, self.height),
         );
         graph
             .output("in", 0)
             .and_then(|parser| parser.input("out", 0))
             .and_then(|parser| parser.parse(&spec))
-            .map_err(|error| ffi::fail("filter graph", &self.path, error))?;
+            .map_err(|error| ffi::fail_said("filter graph", &self.path, error))?;
         graph
             .validate()
-            .map_err(|error| ffi::fail("filter graph", &self.path, error))?;
+            .map_err(|error| ffi::fail_said("filter graph", &self.path, error))?;
         Ok(graph)
     }
 
@@ -1478,12 +1636,20 @@ impl Decoder {
             return Ok(None);
         };
         if self.source_done && self.pending.is_none() && !self.options.looping {
-            // Past the last frame. It has already shown once at its own
-            // instant; the file is over. Its stamp is read with the same
+            // Past the last frame: the file is over once the last frame has
+            // lasted its own length - as long as the stream says it does,
+            // and never less than one output frame, so it shows at least
+            // once. Held one output frame instead, the last frame of 30 fps
+            // footage in a 60 fps export, or of any clip slowed down, was
+            // let go half-way through its own time and the clip's last
+            // frame came out black (#756). Its stamp is read with the same
             // tick of slack as above: a last frame stamped late would
             // otherwise be held for one output frame more than it lasts.
+            let lasts = current.lasts.map_or(rate.frame_duration(), |lasts| {
+                lasts.max(rate.frame_duration())
+            });
             if let Some(pts) = current.pts
-                && pts + rate.frame_duration() <= due
+                && pts + lasts <= due
             {
                 return Ok(None);
             }
@@ -1551,7 +1717,7 @@ fn first_picture_within(path: &Path, name: &'static str, wait: std::time::Durati
         .name("mediacodec-first-picture".to_owned())
         .spawn(move || {
             let attempt = || -> Option<()> {
-                let mut input = ffmpeg::format::input(&path).ok()?;
+                let mut input = crate::ffi::open_file(&path).ok()?;
                 let (mut codec, index) = {
                     let stream = input.streams().best(ffmpeg::media::Type::Video)?;
                     let (codec, _) = Decoder::open_codec(
@@ -1760,16 +1926,67 @@ mod tests {
             .scaled_to(640, 360)
             .filtered("hue=s=0");
         assert_eq!(
-            video_filter(0, &options, 640, 360, None),
+            video_filter(0, &options, 640, 360, None, false),
             "scale=640:360:flags=bilinear,hue=s=0,scale=640:360:flags=bilinear,format=rgba",
         );
+    }
+
+    /// White is white and a grey is its grey at every size, not two steps
+    /// darker where the picture is made larger or smaller (#1137).
+    #[test]
+    fn a_resized_picture_is_as_light_as_its_file() {
+        for (width, height) in [(640, 360), (1280, 720), (480, 270)] {
+            for (level, want) in [(235_u8, 255_u8), (126, 128)] {
+                let mut graph = ffmpeg::filter::Graph::new();
+                let find = |name| ffmpeg::filter::find(name).expect("in every build");
+                graph
+                    .add(
+                        &find("buffer"),
+                        "in",
+                        "video_size=640x360:pix_fmt=yuv420p:time_base=1/25:colorspace=bt709:range=tv",
+                    )
+                    .expect("a source");
+                graph.add(&find("buffersink"), "out", "").expect("a sink");
+                let resized = (width, height) != (640, 360);
+                let spec = video_filter(0, &DecodeOptions::default(), width, height, None, resized);
+                graph
+                    .output("in", 0)
+                    .and_then(|graph| graph.input("out", 0))
+                    .and_then(|graph| graph.parse(&spec))
+                    .expect("parses");
+                graph.validate().expect("valid");
+                let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 640, 360);
+                frame.set_color_space(ffmpeg::color::Space::BT709);
+                frame.set_color_range(ffmpeg::color::Range::MPEG);
+                frame.set_pts(Some(0));
+                frame.data_mut(0).fill(level);
+                frame.data_mut(1).fill(128);
+                frame.data_mut(2).fill(128);
+                graph
+                    .get("in")
+                    .expect("the source")
+                    .source()
+                    .add(&frame)
+                    .expect("takes the frame");
+                let mut out = ffmpeg::frame::Video::empty();
+                graph
+                    .get("out")
+                    .expect("the sink")
+                    .sink()
+                    .frame(&mut out)
+                    .expect("gives it back");
+                assert_eq!(&out.data(0)[..3], &[want; 3], "{width}x{height}, {level}");
+            }
+        }
     }
 
     #[test]
     fn rotation_comes_first() {
         let options = DecodeOptions::default();
-        assert!(video_filter(90, &options, 1080, 1920, None).starts_with("transpose=clock,"));
-        assert!(video_filter(0, &options, 1920, 1080, None).starts_with("scale="));
+        assert!(
+            video_filter(90, &options, 1080, 1920, None, false).starts_with("transpose=clock,")
+        );
+        assert!(video_filter(0, &options, 1920, 1080, None, false).starts_with("scale="));
     }
 
     #[test]
@@ -1785,7 +2002,7 @@ mod tests {
         };
         assert!(!sdr.is_wide());
         assert_eq!(
-            video_filter(0, &options, 640, 360, Some(&sdr)),
+            video_filter(0, &options, 640, 360, Some(&sdr), false),
             "scale=640:360:flags=bilinear,format=rgba"
         );
         let hdr = ColorSignal {
@@ -1796,7 +2013,7 @@ mod tests {
             implied: false,
         };
         assert!(hdr.is_wide() && hdr.is_hdr());
-        let spec = video_filter(0, &options, 640, 360, Some(&hdr));
+        let spec = video_filter(0, &options, 640, 360, Some(&hdr), false);
         assert!(spec.starts_with("scale=640:360:flags=bilinear:in_primaries=bt2020:in_transfer=smpte2084:in_color_matrix=bt2020nc:in_range=tv:out_primaries=bt709"), "{spec}");
         assert!(spec.contains("intent=perceptual,format=rgba"), "{spec}");
         // wide gamut with an SDR curve converts too, and the untagged
@@ -1810,7 +2027,7 @@ mod tests {
         };
         assert!(wide.is_wide() && !wide.is_hdr());
         assert!(
-            video_filter(0, &options, 64, 64, Some(&wide))
+            video_filter(0, &options, 64, 64, Some(&wide), false)
                 .contains(":in_transfer=auto:in_color_matrix=auto:in_range=auto:")
         );
     }
@@ -1873,22 +2090,209 @@ mod tests {
             implied,
         };
         assert_eq!(
-            video_filter(0, &options, 640, 360, Some(&signal(Range::JPEG, true))),
+            video_filter(
+                0,
+                &options,
+                640,
+                360,
+                Some(&signal(Range::JPEG, true)),
+                false
+            ),
             "scale=640:360:flags=bilinear:in_range=pc,format=rgba"
         );
         assert_eq!(
-            video_filter(0, &options, 640, 360, Some(&signal(Range::MPEG, true))),
+            video_filter(
+                0,
+                &options,
+                640,
+                360,
+                Some(&signal(Range::MPEG, true)),
+                false
+            ),
             "scale=640:360:flags=bilinear,format=rgba"
         );
         assert_eq!(
-            video_filter(0, &options, 640, 360, Some(&signal(Range::JPEG, false))),
+            video_filter(
+                0,
+                &options,
+                640,
+                360,
+                Some(&signal(Range::JPEG, false)),
+                false
+            ),
             "scale=640:360:flags=bilinear,format=rgba"
         );
         let limited = options.clone().in_range(Some(ColorRange::Limited));
         assert_eq!(
-            video_filter(0, &limited, 640, 360, Some(&signal(Range::JPEG, true))),
+            video_filter(
+                0,
+                &limited,
+                640,
+                360,
+                Some(&signal(Range::JPEG, true)),
+                false
+            ),
             "scale=640:360:flags=bilinear:in_range=tv,format=rgba"
         );
+    }
+
+    /// A file that names no matrix is read as players read it: HD video
+    /// as BT.709, a wide gamut as Rec. 2020, and SD, stills and RGB left
+    /// as they were. https://github.com/jub0t/Concat/issues/1149
+    #[test]
+    fn a_matrix_nobody_named_is_read_off_the_picture() {
+        use ffmpeg::codec::Id;
+        use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic as Transfer};
+        let signal = |primaries, transfer| ColorSignal {
+            primaries,
+            transfer,
+            matrix: Space::Unspecified,
+            range: Range::MPEG,
+            implied: true,
+        };
+        let plain = signal(Primaries::Unspecified, Transfer::Unspecified);
+        let of = |codec, pixel, still, size| plain.unsaid_matrix(codec, pixel, still, size);
+        for (codec, pixel, still, size, expected) in [
+            (Id::H264, Pixel::YUV420P, false, (1280, 720), Space::BT709),
+            (Id::H264, Pixel::YUV420P, false, (720, 1280), Space::BT709),
+            (Id::VP9, Pixel::YUV420P, false, (1920, 800), Space::BT709),
+            (
+                Id::H264,
+                Pixel::YUV420P,
+                false,
+                (720, 576),
+                Space::Unspecified,
+            ),
+            (
+                Id::H264,
+                Pixel::YUV420P,
+                false,
+                (640, 480),
+                Space::Unspecified,
+            ),
+            // A photo: an AVIF or HEIC is a video stream of one picture.
+            (
+                Id::AV1,
+                Pixel::YUV420P,
+                true,
+                (4000, 3000),
+                Space::Unspecified,
+            ),
+            (
+                Id::WEBP,
+                Pixel::YUV420P,
+                false,
+                (4000, 3000),
+                Space::Unspecified,
+            ),
+            (
+                Id::MJPEG,
+                Pixel::YUVJ420P,
+                false,
+                (1920, 1080),
+                Space::Unspecified,
+            ),
+            (
+                Id::PNG,
+                Pixel::RGBA,
+                false,
+                (1920, 1080),
+                Space::Unspecified,
+            ),
+            (
+                Id::H264,
+                Pixel::GBRP,
+                false,
+                (1920, 1080),
+                Space::Unspecified,
+            ),
+        ] {
+            assert_eq!(
+                of(codec, pixel, still, size),
+                expected,
+                "{codec:?} {pixel:?} {size:?}"
+            );
+        }
+        let wide = signal(Primaries::BT2020, Transfer::SMPTE2084);
+        assert_eq!(
+            wide.unsaid_matrix(Id::HEVC, Pixel::YUV420P10LE, false, (3840, 2160)),
+            Space::BT2020NCL
+        );
+    }
+
+    /// The same HD picture comes out the same colour whether its file
+    /// names its matrix or not, at its own size and at a preview's, which
+    /// is the size of an SD one.
+    #[test]
+    fn an_untagged_hd_file_has_the_colours_of_a_tagged_one() {
+        use crate::encode::{EncodeOptions, Encoder, FrameSink, VideoCodec};
+        use ffmpeg::color::{Primaries, Space, TransferCharacteristic as Transfer};
+        if !VideoCodec::H264.available() {
+            eprintln!("no H.264 encoder in the linked FFmpeg; skipped");
+            return;
+        }
+        let red = |name: &str,
+                   (width, height): (u32, u32),
+                   tags,
+                   shown: Option<(u32, u32)>,
+                   chip: Option<HwDevice>| {
+            let path = std::env::temp_dir().join(format!(
+                "concat-matrix-{}-{name}-{width}.mp4",
+                std::process::id()
+            ));
+            let options = EncodeOptions {
+                codec: VideoCodec::H264,
+                preset: "ultrafast".to_owned(),
+                ..EncodeOptions::default()
+            };
+            let mut encoder =
+                Encoder::create_tagged(&path, width, height, FrameRate::THIRTY, &options, tags)
+                    .expect("an encoder");
+            let mut frame = Frame::black(width, height);
+            frame.fill([200, 40, 40, 255]);
+            for _ in 0..3 {
+                encoder.write_frame(&frame).expect("writes");
+            }
+            encoder.finish().expect("finishes");
+            let asked = match shown {
+                Some((width, height)) => DecodeOptions::default().scaled_to(width, height),
+                None => DecodeOptions::default(),
+            };
+            let asked = match chip {
+                Some(device) => asked.accelerated(device),
+                None => asked,
+            };
+            let mut decoder = Decoder::open(&path, &asked).expect("opens");
+            let matrix = decoder.color().matrix;
+            let frame = decoder.next_frame().expect("decodes").expect("a frame");
+            let _ = std::fs::remove_file(&path);
+            (matrix, [0, 1, 2].map(|at| i32::from(frame.pixels()[at])))
+        };
+        let named = (Primaries::BT709, Transfer::BT709, Space::BT709);
+        let unsaid = (
+            Primaries::Unspecified,
+            Transfer::Unspecified,
+            Space::Unspecified,
+        );
+        let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 3);
+        // In software, and on the chip where this machine has one.
+        let chip = HwDevice::platform_default();
+        for (shown, chip) in [
+            (None, None),
+            (Some((320, 180)), None),
+            (None, chip),
+            (Some((320, 180)), chip),
+        ] {
+            let (_, tagged) = red("named", (1280, 720), named, shown, chip);
+            let (matrix, untagged) = red("unsaid", (1280, 720), unsaid, shown, chip);
+            assert_eq!(matrix, Space::BT709);
+            assert!(near(tagged, [200, 40, 40]), "{tagged:?}");
+            assert!(near(untagged, tagged), "{untagged:?} for {tagged:?}");
+        }
+        // An SD one is still read as BT.601, which these pixels are not.
+        let (matrix, small) = red("unsaid", (640, 480), unsaid, None, None);
+        assert_eq!(matrix, Space::Unspecified);
+        assert!(!near(small, [200, 40, 40]), "{small:?}");
     }
 
     /// A range the caller names is the range the picture is read as: on
@@ -1910,19 +2314,19 @@ mod tests {
             .scaled_to(640, 360)
             .in_range(Some(ColorRange::Full));
         assert_eq!(
-            video_filter(0, &full, 640, 360, Some(&sdr)),
+            video_filter(0, &full, 640, 360, Some(&sdr), false),
             "scale=640:360:flags=bilinear:in_range=pc,format=rgba"
         );
         let limited = DecodeOptions::default()
             .scaled_to(640, 360)
             .in_range(Some(ColorRange::Limited));
         assert_eq!(
-            video_filter(0, &limited, 640, 360, Some(&sdr)),
+            video_filter(0, &limited, 640, 360, Some(&sdr), false),
             "scale=640:360:flags=bilinear:in_range=tv,format=rgba"
         );
         let untold = DecodeOptions::default().scaled_to(640, 360);
         assert_eq!(
-            video_filter(0, &untold, 640, 360, Some(&sdr)),
+            video_filter(0, &untold, 640, 360, Some(&sdr), false),
             "scale=640:360:flags=bilinear,format=rgba",
             "with no override the filter says nothing about range"
         );
@@ -1937,7 +2341,7 @@ mod tests {
             implied: false,
         };
         assert!(
-            video_filter(0, &full, 640, 360, Some(&hdr_full)).contains(":in_range=pc:"),
+            video_filter(0, &full, 640, 360, Some(&hdr_full), false).contains(":in_range=pc:"),
             "a wide picture carries the range among its conversion terms"
         );
         assert_eq!(ColorRange::parse("PC"), Some(ColorRange::Full));
@@ -2239,6 +2643,31 @@ mod tests {
         frames
     }
 
+    /// Paced faster than it was shot, a file's last frame lasts its own
+    /// length: one second of 30 fps read at 60 is sixty frames, the last
+    /// two of them its last picture. The last frame used to last one
+    /// output frame, and the sixtieth of 30 fps footage in a 60 fps export
+    /// came out black (#756).
+    #[test]
+    fn a_paced_files_last_frame_lasts_its_own_length() {
+        let path = grey_steps_in("last-frame", "mp4");
+        let options = DecodeOptions::default().scaled_to(64, 64).in_software();
+        for (fps, count) in [(60, 60), (30, 30)] {
+            let mut paced =
+                Decoder::open(&path, &options.clone().at_rate(FrameRate::from_int(fps)))
+                    .expect("opens");
+            let frames = drain(&mut paced);
+            assert_eq!(frames.len(), count, "one second read at {fps} fps");
+            let last = &frames[count - 1].1;
+            assert!(
+                (i32::from(last.pixels()[0]) - 29 * 8).abs() <= 6,
+                "at {fps} fps the last frame is the file's last picture, not {}",
+                last.pixels()[0]
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The largest difference between two frames, over every channel.
     fn worst_difference(a: &Frame, b: &Frame) -> u32 {
         a.pixels()
@@ -2282,7 +2711,18 @@ mod tests {
 
         let mut cpu = Decoder::open(&path, &software).expect("opens in software");
         let cpu_frames = drain(&mut cpu);
+        let hardware = DecodeOptions {
+            threads: 6,
+            ..hardware
+        };
         let mut gpu = Decoder::open(&path, &hardware).expect("opens on the device");
+        if gpu.hardware().is_some() {
+            assert_eq!(
+                gpu.codec_threads(),
+                i32::from(hardware::DEVICE_FRAME_THREADS),
+                "on the device, its few threads"
+            );
+        }
         let gpu_frames = drain(&mut gpu);
         if cfg!(target_os = "macos") {
             assert_eq!(
@@ -2503,6 +2943,48 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (64, 64));
         let red = decoded.pixels()[0];
         assert!(red > 150, "the picture came through: red {red}");
+    }
+
+    /// AV1 decodes on the chip where it has a decoder, and where it has
+    /// none in software, on every thread asked for and not on the few a
+    /// reader on the device runs (#873). Every frame comes either way.
+    #[test]
+    fn av1_decodes_on_the_chip_or_on_every_thread() {
+        use crate::{EncodeOptions, Encoder, FrameSink, VideoCodec};
+        let path =
+            std::env::temp_dir().join(format!("concat-decode-av1-{}.mp4", std::process::id()));
+        let Ok(mut encoder) = Encoder::create(
+            &path,
+            64,
+            64,
+            FrameRate::THIRTY,
+            &EncodeOptions {
+                codec: VideoCodec::Av1,
+                ..EncodeOptions::default()
+            },
+        ) else {
+            return;
+        };
+        for index in 0..10u8 {
+            let pixels = [index * 20, 90, 30, 255].repeat(64 * 64);
+            let frame = Frame::from_rgba(64, 64, pixels).expect("a frame");
+            encoder.write_frame(&frame).expect("writes");
+        }
+        encoder.finish().expect("finishes");
+        let device = HwDevice::platform_default().unwrap_or(HwDevice::VideoToolbox);
+        let options = DecodeOptions {
+            threads: 6,
+            ..DecodeOptions::default().accelerated(device)
+        };
+        let mut decoder = Decoder::open(&path, &options).expect("opens");
+        let frames = drain(&mut decoder);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(frames.len(), 10);
+        if decoder.hardware().is_some() {
+            assert_eq!(decoder.codec_name(), "av1", "dav1d drives no chip");
+        } else {
+            assert_eq!(decoder.codec_threads(), 6, "every thread asked for");
+        }
     }
 
     /// A device the linked FFmpeg does not carry is asked for and quietly

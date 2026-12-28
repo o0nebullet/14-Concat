@@ -17,14 +17,7 @@ impl Studio {
             .installed_fonts
             .iter()
             .map(|(family, _)| family.clone())
-            .chain(
-                self.session
-                    .as_ref()
-                    .map(|session| session.project().fonts.clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|font| font.family),
-            )
+            .chain(self.doc().fonts.iter().map(|font| font.family.clone()))
             .filter(|family| !family.is_empty())
             .collect();
         own.sort_by_cached_key(|family| family.to_lowercase());
@@ -47,10 +40,8 @@ impl Studio {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.installed_fonts.hash(&mut hasher);
-        if let Some(session) = &self.session {
-            for font in &session.project().fonts {
-                font.family.hash(&mut hasher);
-            }
+        for font in &self.doc().fonts {
+            font.family.hash(&mut hasher);
         }
         self.system_fonts.hash(&mut hasher);
         hasher.finish()
@@ -65,18 +56,26 @@ impl Studio {
     /// so it is there next session and for every project, and registered
     /// on this project; the selected title is set in the first of them.
     pub fn import_fonts(&mut self, paths: Vec<std::path::PathBuf>) {
-        log::info!("fonts: importing {} file(s)", paths.len());
+        log::debug!("fonts: importing {} file(s)", paths.len());
         let mut first: Option<String> = None;
         for path in paths {
             let families = concat_text::families_in(&path);
+            let file_name = crate::studio::file_name_of(&path.to_string_lossy());
             if families.is_empty() {
+                log::warn!(
+                    "fonts: {file_name} was picked as a font and holds none; it is not imported"
+                );
                 self.notify(&tf("studio.notAFont", &[&path.display()]), true);
                 continue;
             }
             let Some(installed) = presets::install_font_file(&self.host.dirs, &path) else {
+                log::warn!(
+                    "fonts: {file_name} could not be copied into Concat's fonts; it is not imported"
+                );
                 self.notify(&tf("studio.notAFont", &[&path.display()]), true);
                 continue;
             };
+            log::info!("fonts: imported {file_name} · {}", families.join(", "));
             let file = installed.to_string_lossy().into_owned();
             for family in families {
                 if !self.installed_fonts.iter().any(|(held, _)| *held == family) {
@@ -101,13 +100,8 @@ impl Studio {
     /// project already carries, or one that is not the app's to register.
     pub(super) fn ensure_font(&mut self, family: &str) {
         let family = family.trim().trim_matches('"');
-        let carried = self.session.as_ref().is_some_and(|session| {
-            session
-                .project()
-                .fonts
-                .iter()
-                .any(|font| font.family == family)
-        });
+        let carried =
+            self.session.is_some() && self.doc().fonts.iter().any(|font| font.family == family);
         if carried {
             return;
         }
@@ -122,33 +116,37 @@ impl Studio {
         if field == ClipTextField::Color
             && let Some((id, start, end)) = self.styled_words()
         {
-            let patch = model::RunStyle {
-                color: Some(hex_of(value)),
-                ..model::RunStyle::default()
+            let mut opaque = doc_view::from_slint(value);
+            opaque.a = 255;
+            let patch = concat_doc::commands::RunStyle {
+                color: Some(opaque),
+                ..Default::default()
             };
             self.style_words(&id, start, end, &patch);
             return;
         }
-        let ids = self.edit_targets();
+        // A caption's colours are its lane's: every caption's.
+        let ids = self.style_targets();
         if ids.is_empty() {
             return;
         }
         self.commit_targets = ids.clone();
         self.begin_echo();
+        let colour = doc_view::from_slint(value);
         for id in ids {
-            let Some(clip) = self.echo_clip_mut(&id) else {
-                continue;
-            };
-            if clip.kind != model::ClipKind::Text {
-                continue;
-            }
-            let text = clip.text.get_or_insert_with(TextStyle::default);
-            match field {
-                ClipTextField::Color => text.color = hex_of(value),
-                ClipTextField::StrokeColor => text.stroke_color = hex_rgba(value),
-                ClipTextField::Background => text.background = hex_with_alpha(value),
-                _ => {}
-            }
+            self.echo_edit(&id, |clip| {
+                let Some(text) = doc_view::title_mut(clip) else {
+                    return;
+                };
+                match field {
+                    // The fill is the words' own colour; its strength is
+                    // the title's opacity.
+                    ClipTextField::Color => text.color = model::Color { a: 255, ..colour },
+                    // A plate seen through entirely is no plate.
+                    ClipTextField::Background => text.plate = (colour.a > 0).then_some(colour),
+                    _ => {}
+                }
+            });
         }
     }
 
@@ -162,32 +160,39 @@ impl Studio {
         }
         self.commit_targets = ids.clone();
         self.begin_echo();
-        let hex = crate::format::hex_rgba(value);
+        let colour = doc_view::from_slint(value);
         for id in ids {
-            let Some(clip) = self.echo_clip_mut(&id) else {
-                continue;
-            };
-            if clip.kind != model::ClipKind::Shape {
-                continue;
-            }
-            let shape = clip.shape.get_or_insert_with(model::ShapeStyle::default);
-            match which {
-                0 => shape.fill = hex.clone(),
-                1 => {
-                    shape
-                        .gradient
-                        .get_or_insert_with(model::ShapeGradient::default)
-                        .color = hex.clone();
+            self.echo_edit(&id, |clip| {
+                let Some(shape) = doc_view::shape_mut(clip) else {
+                    return;
+                };
+                match which {
+                    0 => shape.fill = Some(colour),
+                    1 => {
+                        shape
+                            .gradient
+                            .get_or_insert(model::Gradient {
+                                color: colour,
+                                angle: 0.0,
+                                radial: false,
+                            })
+                            .color = colour;
+                    }
+                    2 => shape.stroke = Some(colour),
+                    3 => {
+                        shape
+                            .shadow
+                            .get_or_insert(model::ShapeShadow {
+                                color: colour,
+                                angle: 90.0,
+                                distance: 0.01,
+                                blur: 0.02,
+                            })
+                            .color = colour;
+                    }
+                    _ => {}
                 }
-                2 => shape.stroke = hex.clone(),
-                3 => {
-                    shape
-                        .shadow
-                        .get_or_insert_with(model::ShapeShadow::default)
-                        .color = hex.clone()
-                }
-                _ => {}
-            }
+            });
         }
     }
 
@@ -197,7 +202,7 @@ impl Studio {
     // own: drag over them in the Text tab's box and the colour, B/I/U/S
     // and size go on those words alone, the way After Effects recolours
     // a dragged-over word. They are runs on the title's style, kept
-    // with the words as they are typed; see `concat_project::runs`.
+    // with the words as they are typed.
 
     /// The text box's selection, from the box: where its anchor and its
     /// cursor are, as bytes into its words. A selection with nothing in it
@@ -209,8 +214,7 @@ impl Studio {
         };
         let Some(content) = self
             .clip(&id)
-            .filter(|clip| clip.kind == model::ClipKind::Text)
-            .and_then(|clip| clip.text.as_ref())
+            .and_then(doc_view::title)
             .map(|text| text.content.clone())
         else {
             self.words = None;
@@ -229,12 +233,8 @@ impl Studio {
         if self.sole_selection().as_deref() != Some(id.as_str()) {
             return None;
         }
-        let text = self
-            .clip(id)
-            .filter(|clip| clip.kind == model::ClipKind::Text)?
-            .text
-            .as_ref()?;
-        let count = text.char_count();
+        let text = doc_view::title(self.clip(id)?)?;
+        let count = doc_view::char_count(text);
         let (start, end) = ((*start).min(count), (*end).min(count));
         (start < end).then(|| (id.clone(), start, end))
     }
@@ -248,11 +248,11 @@ impl Studio {
         id: &str,
         field: ClipField,
         value: f64,
-    ) -> Option<model::RunStyle> {
-        let mut patch = model::RunStyle::default();
+    ) -> Option<concat_doc::commands::RunStyle> {
+        let mut patch = concat_doc::commands::RunStyle::default();
         match field {
             ClipField::FontSize => {
-                let size = self.clip(id)?.text.as_ref()?.font_size.max(0.005);
+                let size = doc_view::title(self.clip(id)?)?.font_size.max(0.005);
                 patch.font_scale = Some(value.clamp(0.01, 0.5) / size);
             }
             ClipField::FontWeight => patch.font_weight = Some(value.clamp(100.0, 900.0)),
@@ -271,13 +271,16 @@ impl Studio {
         id: &str,
         start: usize,
         end: usize,
-        patch: &model::RunStyle,
+        patch: &concat_doc::commands::RunStyle,
     ) {
         self.commit_targets = vec![id.to_owned()];
         self.begin_echo();
-        if let Some(text) = self.echo_clip_mut(id).and_then(|clip| clip.text.as_mut()) {
-            text.style_range(start, end, patch);
-        }
+        self.echo_edit(id, |clip| {
+            if let Some(text) = doc_view::title_mut(clip) {
+                text.runs =
+                    doc_view::restyle_runs(&text.runs, start as u32, end as u32, Some(patch));
+            }
+        });
     }
 
     /// The selected words back in the title's own look.
@@ -287,9 +290,11 @@ impl Studio {
         };
         self.commit_targets = vec![id.clone()];
         self.begin_echo();
-        if let Some(text) = self.echo_clip_mut(&id).and_then(|clip| clip.text.as_mut()) {
-            text.clear_range(start, end);
-        }
+        self.echo_edit(&id, |clip| {
+            if let Some(text) = doc_view::title_mut(clip) {
+                text.runs = doc_view::restyle_runs(&text.runs, start as u32, end as u32, None);
+            }
+        });
         self.clip_commit();
     }
 
@@ -303,8 +308,8 @@ impl Studio {
             .edit_targets()
             .first()
             .and_then(|id| self.clip(id))
-            .filter(|clip| clip.kind == model::ClipKind::Text)
-            .and_then(|clip| clip.text.clone())
+            .and_then(doc_view::title)
+            .cloned()
         else {
             return;
         };
@@ -312,8 +317,9 @@ impl Studio {
         // them: a run says nothing about another title's words.
         style.content.clear();
         style.runs.clear();
-        self.prefs.title_style = Some(style);
+        self.prefs.title_look = Some(crate::prefs::TitleLook::from_title(&style));
         self.prefs.save(&self.host.dirs);
+        self.paint_text_cards();
         self.notify(&t("textPanel.newTitlesUseThisStyle"), false);
     }
 
@@ -363,18 +369,38 @@ impl Studio {
         };
         let mut commands = Vec::new();
         for id in &ids {
+            let Some(item) = doc_view::parse::<ItemId>(id) else {
+                continue;
+            };
             let (Some(after), Some(before)) = (
-                echo.active().clip(id),
-                self.session
-                    .as_ref()
-                    .and_then(|session| session.project().active().clip(id)),
+                doc_view::item(&echo, item),
+                doc_view::item(self.committed(), item),
             ) else {
                 continue;
             };
-            commands.extend(clip_commands(id, before, after, self.prefs.magnetic));
+            commands.extend(clip_edit_commands(
+                item,
+                before,
+                after,
+                self.prefs.magnetic(),
+            ));
         }
         if commands.is_empty() {
             return;
+        }
+        // Every caption of a caption lane restyled or moved (the batch
+        // `style_targets` made of one, or all of them selected): the lane's
+        // look follows, so captions laid on it later take this one.
+        if let Some(first) = ids.first()
+            && let Some(after) = doc_view::item_by(&echo, first)
+            && let Some(lane) = doc_view::lane(self.committed(), after.lane)
+            && let Some(look) = lane.captions.as_ref()
+            && let Some(next) = lane_look_after(&echo, after.lane, &ids, look)
+        {
+            commands.push(Command::SetCaptionLook {
+                lane: after.lane,
+                look: Some(next),
+            });
         }
         // One undo step per gesture, not per pointer move: a commit that
         // changes the same things on the same clips as the last, within a
@@ -383,13 +409,7 @@ impl Studio {
         // gesture on the same knob.
         let key = format!("{}:{}", ids.join("+"), commit_key(&commands));
         let now = std::time::Instant::now();
-        let continues = self
-            .last_commit
-            .as_ref()
-            .is_some_and(|(last, at)| *last == key && now.duration_since(*at).as_millis() < 900);
-        if !continues && let Some(session) = self.session.as_mut() {
-            session.end_gesture();
-        }
+        self.continue_gesture(&key, now);
         let command = match commands.len() {
             1 => commands.remove(0),
             _ => Command::Batch { commands },
@@ -397,4 +417,43 @@ impl Studio {
         self.apply_within(&key, command);
         self.last_commit = Some((key, now));
     }
+}
+
+/// A caption lane's look after an edit to the clips `ids`, as `echo` has
+/// them, when the edit gives it a new one.
+///
+/// The lane follows only an edit to every caption on it: some of them
+/// restyled or moved are theirs alone. Its look is the first clip's, and
+/// its place is where the captions sit when they all sit at one height;
+/// with any of them apart, or riding keys, the lane keeps the place it
+/// had, and applying the look moves none of them.
+pub(super) fn lane_look_after(
+    echo: &model::Model,
+    lane: model::LaneId,
+    ids: &[String],
+    look: &model::CaptionLook,
+) -> Option<model::CaptionLook> {
+    let captions: Vec<(String, &Item)> = doc_view::on_lane(echo, lane)
+        .filter(|(_, item)| doc_view::title(item).is_some())
+        .map(|(id, item)| (id.to_string(), item))
+        .collect();
+    if captions.is_empty() || !captions.iter().all(|(id, _)| ids.contains(id)) {
+        return None;
+    }
+    let first = doc_view::item_by(echo, ids.first()?)?;
+    let style = doc_view::title(first)?;
+    let height = &first.picture.offset_y;
+    let together = captions.iter().all(|(_, caption)| {
+        let own = &caption.picture.offset_y;
+        own.keys.is_empty() && own.value == height.value
+    });
+    let next = model::CaptionLook::of(
+        style,
+        if together {
+            height.value
+        } else {
+            look.offset_y
+        },
+    );
+    (next != *look).then_some(next)
 }

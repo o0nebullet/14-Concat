@@ -13,7 +13,50 @@
 //! un-cancelled by a stale start or stopped by a stale cancel.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub use concat_sched as sched;
+
+/// The process's one scheduler, opened the first time a job is handed to
+/// it and sized to this machine's cores and memory.
+///
+/// One, because what it is for is one owner of how much of the machine is
+/// in use: every export, analysis and decode ahead in the process, the
+/// window's and the API's alike, takes its turn and its cores here, where
+/// each used to bring threads of its own and none knew of the others.
+pub fn scheduler() -> &'static concat_sched::Scheduler {
+    static SCHEDULER: OnceLock<concat_sched::Scheduler> = OnceLock::new();
+    SCHEDULER.get_or_init(|| {
+        let machine = concat_sched::Machine::detect(crate::memory::total());
+        let budget = concat_sched::Budget::for_machine(machine);
+        log::info!("jobs: {budget}");
+        concat_sched::Scheduler::new(concat_sched::Config::new(budget).events(|event| {
+            // A job on the frame's lane or among the short ones that ran
+            // for seconds belongs with the long jobs, where it cannot hold
+            // up the monitor's frames: said, so it is found.
+            if let concat_sched::Event::Finished {
+                job,
+                ran: Some(ran),
+                ..
+            } = event
+                && matches!(job.lane, concat_sched::Lane::Frame | concat_sched::Lane::Io)
+                && *ran > SHORT
+            {
+                log::warn!(
+                    "jobs: {} held a {} worker for {}; work that long belongs with the long jobs",
+                    job.label,
+                    job.lane.name(),
+                    concat_log::span(*ran)
+                );
+            }
+        }))
+    })
+}
+
+/// The longest a job on the frame's lane or among the short ones is
+/// expected to run. A frame decoded from a keyframe seconds away, or a
+/// probe of a large import, is a second or two.
+const SHORT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The slot: at most one running job, identified by its own cancel flag.
 pub struct SingleFlight {
@@ -178,7 +221,7 @@ impl Drop for Tripwire {
 
 /// Whether process `pid` is running.
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -190,7 +233,7 @@ fn alive(pid: u32) -> bool {
 
 /// Whether process `pid` is running.
 #[cfg(windows)]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -209,8 +252,9 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+/// Whether process `pid` is running.
 #[cfg(not(any(unix, windows)))]
-fn alive(_pid: u32) -> bool {
+pub fn alive(_pid: u32) -> bool {
     false
 }
 

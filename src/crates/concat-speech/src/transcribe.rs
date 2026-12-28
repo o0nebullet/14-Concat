@@ -5,8 +5,9 @@
 //!
 //! whisper.cpp runs in-process through `whisper-rs`: no binary to ship or
 //! find, and cancellation is a
-//! callback returning `true`. On macOS the Metal build is used, so the
-//! encoder runs on the GPU.
+//! callback returning `true`. On macOS the Metal build is used, so on a
+//! Mac with Apple's own GPU the encoder runs there; an Intel Mac's GPU is
+//! left alone (`whisper_gpu`).
 //!
 //! Two pieces:
 //!
@@ -18,8 +19,10 @@
 //! 2. **Transcription.** The engine's audio decoder hands over the clip's
 //!    window as 16 kHz mono floats - the input whisper wants. Silero finds
 //!    the speech in it, and whisper hears only that, laid end to end: the
-//!    silence and the music between are where it made words up. The
-//!    language is the one asked for, or the one heard over the speech,
+//!    silence and the music between are where it made words up. An
+//!    answer that threw away more sound as loud as speech than it kept is
+//!    not taken, and whisper hears the whole (`Doubt`). The language is
+//!    the one asked for, or the one heard over the speech,
 //!    and it is fixed for the whole run. The segments come back relative
 //!    to the window, with what whisper heard but did not mean - a line it
 //!    had no confidence in over what it took for silence, a phrase looped
@@ -30,6 +33,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use concat_core::Halt;
+use concat_doc::model::{spaced, word_spans};
 use concat_host::{AppDirs, SingleFlight};
 use concat_media::{AudioDecoder, AudioOptions, SampleFormat};
 use serde::{Deserialize, Serialize};
@@ -153,6 +158,9 @@ pub fn english_only(id: &str) -> bool {
     known(id).is_some_and(|model| model.english_only)
 }
 
+#[cfg(feature = "parakeet")]
+use crate::words::Recogniser;
+use crate::words::{Layout, Word, captions};
 use crate::{DownloadProgress, JobStage};
 
 /// One downloadable Whisper model. Sizes are approximate, for progress bars
@@ -343,6 +351,111 @@ pub fn cpu_backend() -> Result<String, String> {
         .clone()
 }
 
+/// Whether whisper runs on this machine's GPU: `Ok` with the GPU's name,
+/// or `Err` with why the CPU runs it instead. Asked once per process, after
+/// [`cpu_backend`], and the answer is logged, so a report says which path
+/// its captions took.
+///
+/// On a Mac the GPU path is Metal, and whisper.cpp's Metal kernels are
+/// written for Apple's own GPUs, family 7 (M1) and newer. On an older one -
+/// every Intel Mac's, Intel or AMD - ggml keeps the matrix products, the
+/// softmax and the norms on the CPU and sends the rest to the GPU, building
+/// each kernel the first time a graph needs it. A kernel the driver will
+/// not build comes back as no kernel at all, which this ggml then reads
+/// through: a crash at address 0 on the thread that called whisper, the
+/// moment captions start (#758; llama.cpp #25648 is the same read). The
+/// Intel Iris of a 2013 MacBook Pro failed to build its kernels this way
+/// (whisper.cpp #3116). whisper.cpp 1.7 refused these GPUs itself ("Metal
+/// GPU does not support family 7 - falling back to CPU"); 1.8 dropped the
+/// check, and this puts it back. They gain little from Metal besides: the
+/// heavy work stayed on the CPU.
+///
+/// The builds for other systems have no GPU path at all.
+fn whisper_gpu() -> Result<String, String> {
+    use whisper_rs::whisper_rs_sys as sys;
+
+    fn ask() -> Result<String, String> {
+        // Drawing in software - the person's choice, or a start after the
+        // GPU hung or killed a launch - keeps every GPU out of the app,
+        // whisper's too: the device that froze the machine is the one it
+        // would run on.
+        if std::env::var("CONCAT_GPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("software")) {
+            return Err("Concat draws in software, which keeps the GPU out of it".to_owned());
+        }
+        // SAFETY: lookups in ggml's registry of devices, which ggml guards
+        // itself; descriptions are C strings ggml owns for the life of the
+        // process.
+        let (device, name) = unsafe {
+            let device = (0..sys::ggml_backend_dev_count())
+                .map(|index| sys::ggml_backend_dev_get(index))
+                .find(|&device| {
+                    !device.is_null()
+                        && matches!(
+                            sys::ggml_backend_dev_type(device),
+                            sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU
+                                | sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+                        )
+                })
+                .ok_or_else(|| "this build has no GPU path".to_owned())?;
+            let description = sys::ggml_backend_dev_description(device);
+            let name = if description.is_null() {
+                "the GPU".to_owned()
+            } else {
+                std::ffi::CStr::from_ptr(description)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (device, name)
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                // ggml-metal.h. whisper-rs-sys's bindings carry it only when
+                // bindgen ran over that header, so it is named here.
+                fn ggml_backend_metal_supports_family(
+                    backend: sys::ggml_backend_t,
+                    family: std::os::raw::c_int,
+                ) -> bool;
+            }
+            // SAFETY: `device` is the registry's Metal device, found above;
+            // the backend made from it is asked its family and freed.
+            let apple7 = unsafe {
+                let backend = sys::ggml_backend_dev_init(device, std::ptr::null());
+                if backend.is_null() {
+                    return Err(format!("{name} would not start Metal"));
+                }
+                let apple7 = ggml_backend_metal_supports_family(backend, 7);
+                sys::ggml_backend_free(backend);
+                apple7
+            };
+            if !apple7 {
+                return Err(format!(
+                    "{name} is older than Apple's GPU family 7, which whisper's Metal kernels are written for"
+                ));
+            }
+            Ok(format!("{name} · Metal"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = device;
+            Ok(name)
+        }
+    }
+
+    static ANSWER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    ANSWER
+        .get_or_init(|| {
+            let answer = ask();
+            match &answer {
+                Ok(gpu) => log::info!("captions: whisper runs on the GPU · {gpu}"),
+                Err(why) => log::info!("captions: whisper runs on the CPU · {why}"),
+            }
+            answer
+        })
+        .clone()
+}
+
 fn model_file(dirs: &AppDirs, id: &str) -> Result<PathBuf, String> {
     // Ids come from our own table; anything else is a bug, not input.
     known(id).ok_or_else(|| format!("unknown model {id:?}"))?;
@@ -375,7 +488,7 @@ fn speech_spans(dirs: &AppDirs, samples: &[f32], threads: usize) -> Option<Vec<(
     let spans = vad_model(dirs).and_then(|path| {
         let path = path
             .to_str()
-            .ok_or_else(|| format!("{} is not a path whisper can open", path.display()))?
+            .ok_or_else(|| format!("{} is not a path Concat can open", path.display()))?
             .to_owned();
         let mut context_params = WhisperVadContextParams::new();
         context_params.set_n_threads(threads as i32);
@@ -395,6 +508,20 @@ fn speech_spans(dirs: &AppDirs, samples: &[f32], threads: usize) -> Option<Vec<(
             log::warn!("transcribe: whisper hears all of the sound, and times it: {error}");
         })
         .ok()
+}
+
+/// Where somebody speaks in `samples`, 16 kHz mono: stretches in seconds
+/// from their start, in order. What the footage store keeps of a file.
+pub fn speech_in(dirs: &AppDirs, samples: &[f32]) -> Result<Vec<(f64, f64)>, String> {
+    cpu_backend()?;
+    speech_spans(dirs, samples, voice_threads())
+        .ok_or_else(|| "the voice detector did not run; the log says why".to_owned())
+}
+
+/// Threads the voice detector is given: it hears a thirtieth of a second
+/// at a time, and more threads than a few only wait for one another.
+fn voice_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |count| count.get().clamp(1, 4))
 }
 
 /// What whisper is given to hear: the speech of the sound, cut out and
@@ -514,6 +641,189 @@ fn on_speech(start: f64, end: f64, speech: &[(f64, f64)]) -> (f64, f64) {
     (start.max(first), end.min(last))
 }
 
+/// What whisper hears of `samples`, and the speech its captions are timed
+/// by, from the detector's answer: the speech cut out and laid end to end,
+/// or the whole of the sound when there is no answer, when the recipe
+/// wants the whole, or when the answer is in [`Doubt`]. Says which in the
+/// log.
+fn hear(
+    samples: &[f32],
+    detected: Option<Vec<(f64, f64)>>,
+    recipe: Recipe,
+) -> (SpeechReel<'_>, Vec<(f64, f64)>) {
+    let total = samples.len() as f64 / f64::from(SAMPLE_RATE);
+    let Some(spans) = detected else {
+        return (SpeechReel::whole(samples), Vec::new());
+    };
+    let cut = SpeechReel::cut(samples, &spans);
+    let measure = Doubt::measure(samples, &spans, &cut);
+    if let Some(doubt) = measure.as_ref().filter(|doubt| doubt.holds()) {
+        log::info!(
+            "transcribe: whisper hears all {total:.1} s of the sound, not the speech detector's \
+             {:.1} s in {} piece(s): {doubt}",
+            cut.seconds(),
+            cut.pieces.len(),
+        );
+        return (SpeechReel::whole(samples), Vec::new());
+    }
+    if !recipe.speech_only {
+        return (SpeechReel::whole(samples), spans);
+    }
+    if cut.samples.is_empty() {
+        log::info!("transcribe: no speech heard in {total:.1} s of sound");
+    } else {
+        // What an answer that was taken left out is said too: a share of
+        // the speech lost short of the rule shows in a report's log.
+        let left_out = measure
+            .filter(|measure| measure.thrown >= MIN_THROWN)
+            .map(|measure| format!(" · {:.1} s as loud as speech left out", measure.thrown))
+            .unwrap_or_default();
+        log::info!(
+            "transcribe: {:.1} s of speech in {} piece(s), of {total:.1} s of sound{left_out}",
+            cut.seconds(),
+            cut.pieces.len(),
+        );
+    }
+    (cut, spans)
+}
+
+/// Why the speech detector's answer is not taken: it threw away more of
+/// the sound that is as loud as speech than it kept. Skipping silence is
+/// an optimisation and must never drop speech, so the answer is checked
+/// against the sound's own levels before whisper is held to it.
+///
+/// The sound is read in 20 ms frames, and a frame is as loud as speech
+/// when it is within [`UNDER_SPEECH`] of the median frame of the speech
+/// the detector heard. `kept` is the seconds of such frames inside the
+/// reel whisper would hear, `thrown` the seconds outside it. Levels are
+/// relative to the speech, not to the sound's floor: under a music bed
+/// louder than the voice the floor is the music, and a bar above it
+/// counted nothing, kept or thrown, while the detector lost 54 s of 92.
+///
+/// A detector that is right throws away silence, room tone and the odd
+/// music sting: little sound as loud as the speech beside what it keeps.
+/// On synthesised dialogue - clean, at -45 dB, clipped, over music or
+/// pink noise at 0 to 20 dB SNR, 16, 44.1 and 48 kHz - Silero kept all of
+/// it. With music 10 dB over the voice it kept 38 s of 92, and in #763
+/// 9.6 s of 92 s of continuous talk: each a claim that most of the
+/// clip's sound is not speech, which is the claim a detector that has
+/// failed makes. When it is true - a music video with a line in it - not
+/// taking it costs what 0.2.8 did, whisper over all of it with its own
+/// pruning; when it is false, taking it loses the captions for good. So
+/// it is not taken.
+///
+/// With no speech heard there is no voice to measure against, and the
+/// loudest tenth of the sound stands in for one. A sound that is quiet
+/// throughout ([`QUIET`]) - silence, a room's own tone - has no speech in
+/// it to lose, and nothing is captioned, as before. Any other goes to
+/// whisper whole, steady or not: with a voice 18 and 22 dB under music
+/// the detector heard no speech at all, and whisper, given all of it,
+/// wrote every line; given the music alone, hiss, room tone or silence it
+/// wrote none (base.en; the multilingual models were not at hand).
+#[derive(Debug, PartialEq)]
+struct Doubt {
+    kept: f64,
+    thrown: f64,
+}
+
+/// A frame is as loud as speech within this of the speech's median: a
+/// voice's own frames spread about that wide, and a steady background
+/// further under it is not a line the detector missed.
+const UNDER_SPEECH: f32 = 10.0;
+/// A sound whose loudest tenth of frames is under this, in dBFS, is quiet
+/// throughout: silence or a room's own tone, under the quietest voice a
+/// microphone hands over.
+const QUIET: f32 = -55.0;
+/// Less loud sound thrown away than this is no doubt: shorter than a word.
+const MIN_THROWN: f64 = 0.5;
+
+impl Doubt {
+    /// The measure of an answer, taken or not; none for a sound with no
+    /// frames, or a steady one in which no speech was heard.
+    fn measure(samples: &[f32], speech: &[(f64, f64)], reel: &SpeechReel) -> Option<Doubt> {
+        const FRAME: usize = SAMPLE_RATE as usize / 50;
+        let rate = f64::from(SAMPLE_RATE);
+        let levels: Vec<f32> = samples
+            .chunks(FRAME)
+            .map(|frame| {
+                let power = frame
+                    .iter()
+                    .map(|&s| if s.is_finite() { s * s } else { 0.0 })
+                    .sum::<f32>()
+                    / frame.len() as f32;
+                10.0 * power.max(1e-12).log10()
+            })
+            .collect();
+        if levels.is_empty() {
+            return None;
+        }
+        let percentile = |mut values: Vec<f32>, share: f64| {
+            values.sort_by(f32::total_cmp);
+            values[((values.len() - 1) as f64 * share) as usize]
+        };
+        let centre = |index: usize| (index * FRAME + FRAME / 2) as f64 / rate;
+        let heard: Vec<f32> = levels
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| {
+                let at = centre(index);
+                speech.iter().any(|&(from, to)| from <= at && at < to)
+            })
+            .map(|(_, &level)| level)
+            .collect();
+        let voice = if heard.is_empty() {
+            let loud = percentile(levels.clone(), 0.9);
+            if loud < QUIET {
+                return None;
+            }
+            loud
+        } else {
+            percentile(heard, 0.5)
+        };
+        let bar = voice - UNDER_SPEECH;
+        let (mut kept, mut thrown) = (0.0, 0.0);
+        for (index, &level) in levels.iter().enumerate() {
+            if level < bar {
+                continue;
+            }
+            let at = index * FRAME + FRAME / 2;
+            let seconds = FRAME.min(samples.len() - index * FRAME) as f64 / rate;
+            if reel
+                .pieces
+                .iter()
+                .any(|piece| piece.from <= at && at < piece.from + piece.len)
+            {
+                kept += seconds;
+            } else {
+                thrown += seconds;
+            }
+        }
+        Some(Doubt { kept, thrown })
+    }
+
+    /// Whether the answer is not to be taken: more sound as loud as
+    /// speech thrown away than kept.
+    fn holds(&self) -> bool {
+        self.thrown > self.kept && self.thrown >= MIN_THROWN
+    }
+
+    /// The measure of an answer that is not to be taken.
+    #[cfg(test)]
+    fn of(samples: &[f32], speech: &[(f64, f64)], reel: &SpeechReel) -> Option<Doubt> {
+        Self::measure(samples, speech, reel).filter(Doubt::holds)
+    }
+}
+
+impl std::fmt::Display for Doubt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "it threw away {:.1} s of sound as loud as speech and kept {:.1} s",
+            self.thrown, self.kept
+        )
+    }
+}
+
 /// The VAD model as a file whisper can open, written beside the
 /// transcription models the first time it is wanted.
 fn vad_model(dirs: &AppDirs) -> Result<PathBuf, String> {
@@ -560,19 +870,24 @@ pub struct TranscriberStatus {
 }
 
 /// One caption, in seconds relative to the transcribed window's start.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
     /// Seconds from the window's start.
     pub start: f64,
     /// Seconds from the window's start.
     pub end: f64,
-    /// What was said.
+    /// What was said: a line, or two joined by a line break.
     pub text: String,
+    /// Its words, each timed, in seconds from the window's start: every
+    /// recogniser's, whisper's by its tokens (or, where it gave no token
+    /// times, by the line's time spread over its words).
+    #[serde(default)]
+    pub words: Vec<Word>,
 }
 
 /// What to transcribe.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscribeRequest {
     /// The media file to transcribe.
@@ -592,6 +907,10 @@ pub struct TranscribeRequest {
     /// English-only model hears English whatever this says.
     #[serde(default)]
     pub language: Option<String>,
+    /// Where somebody speaks in the window, in seconds from its start, when
+    /// that was found before: it is then not looked for again.
+    #[serde(default)]
+    pub speech: Option<Vec<(f64, f64)>>,
 }
 
 struct LoadedModel {
@@ -697,6 +1016,7 @@ impl Transcriber {
                     size_bytes: model.approx_bytes,
                     downloaded: dir.join(format!("ggml-{}.bin", model.id)).is_file(),
                 })
+                .chain(fast_model_status(dirs))
                 .collect(),
         })
     }
@@ -712,8 +1032,12 @@ impl Transcriber {
         dirs: &AppDirs,
         id: &str,
         mut progress: impl FnMut(DownloadProgress),
-    ) -> Result<(), String> {
+    ) -> Result<(), Halt> {
         let job = self.downloads.begin("model download")?;
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::ID {
+            return crate::parakeet::download(dirs, job.cancel_flag(), &mut progress);
+        }
         let destination = model_file(dirs, id)?;
         if destination.is_file() {
             return Ok(());
@@ -748,6 +1072,10 @@ impl Transcriber {
     /// browser and hand the file to [`concat_host::models::supply`] under
     /// that name. `None` for a model Concat does not know.
     pub fn model_sources(id: &str) -> Option<(String, Vec<String>)> {
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::ID {
+            return Some(crate::parakeet::sources());
+        }
         known(id)?;
         let file = model_archive(id);
         let sources = concat_host::models::sources(&file, &model_upstream(id));
@@ -761,6 +1089,13 @@ impl Transcriber {
 
     /// Removes a downloaded model file, unless a transcription is using it.
     pub fn delete_model(&self, dirs: &AppDirs, id: &str) -> Result<(), String> {
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::ID {
+            if self.gate.is_busy() {
+                return Err("a transcription is running - wait for it or cancel it first".into());
+            }
+            return crate::parakeet::delete(dirs);
+        }
         let file = model_file(dirs, id)?;
         let mut loaded = self.model.try_lock().map_err(|_| {
             "a transcription is running - wait for it or cancel it first".to_owned()
@@ -792,7 +1127,7 @@ impl Transcriber {
         dirs: &AppDirs,
         request: &TranscribeRequest,
         progress: impl FnMut(JobStage) + Send + 'static,
-    ) -> Result<Vec<Segment>, String> {
+    ) -> Result<Vec<Segment>, Halt> {
         self.run(dirs, request, Recipe::SHIPPED, progress)
     }
 
@@ -802,20 +1137,29 @@ impl Transcriber {
         request: &TranscribeRequest,
         recipe: Recipe,
         mut progress: impl FnMut(JobStage) + Send + 'static,
-    ) -> Result<Vec<Segment>, String> {
+    ) -> Result<Vec<Segment>, Halt> {
         let job = self.gate.begin("transcription")?;
         let cancel = job.cancel_handle();
 
-        let model_path = model_file(dirs, &request.model_id)?;
-        if !model_path.is_file() {
+        // The fast model chosen hears its own languages and hands the rest
+        // to whisper; see `fast_hears`.
+        let fast_chosen = is_fast(&request.model_id);
+        if fast_chosen {
+            if !fast_installed(dirs) {
+                return Err(
+                    "the fast captions model is not downloaded - see Settings > Transcriber".into(),
+                );
+            }
+        } else if !model_file(dirs, &request.model_id)?.is_file() {
             return Err(format!(
                 "model {} is not downloaded - see Settings > Transcriber",
                 request.model_id
-            ));
+            )
+            .into());
         }
         // NaN is refused along with zero and negative windows.
         if request.window.is_nan() || request.window <= 0.0 {
-            return Err("nothing to transcribe: the clip covers no time".to_owned());
+            return Err("nothing to transcribe: the clip covers no time".into());
         }
         let asked = asked_language(request.language.as_deref())?;
         // Before anything of ggml's runs - Silero's context below included.
@@ -826,25 +1170,17 @@ impl Transcriber {
 
         // The window, as whisper wants it: 16 kHz mono floats.
         progress(JobStage::Reading);
-        let mut decoder = AudioDecoder::open(
+        let samples = read_16k(
             &request.path,
-            &AudioOptions {
-                start: Some(request.source_start),
-                duration: Some(request.window),
-                filters: Vec::new(),
-                rate: SAMPLE_RATE,
-                channels: 1,
-                format: SampleFormat::F32,
-                stream: request.audio_stream.map(|index| index as usize),
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        let samples = decoder.collect_f32().map_err(|error| error.to_string())?;
+            request.source_start,
+            Some(request.window),
+            request.audio_stream,
+        )?;
         if samples.is_empty() {
-            return Err("nothing to transcribe: the clip has no audio".to_owned());
+            return Err("nothing to transcribe: the clip has no audio".into());
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err("transcription cancelled".to_owned());
+            return Err(Halt::Cancelled);
         }
 
         // Two hardware threads are left to the rest of the app: playback,
@@ -856,58 +1192,88 @@ impl Transcriber {
             .unwrap_or(4);
 
         // Where the speech is; see `VAD_MODEL`. Whisper hears only that,
-        // and the captions are timed by it. A clip in which Silero hears no
-        // speech at all has nothing to caption: whisper given music or
-        // silence alone is where "thanks for watching" came from.
-        let speech = speech_spans(dirs, &samples, threads);
-        let reel = match &speech {
-            Some(spans) if recipe.speech_only => SpeechReel::cut(&samples, spans),
-            _ => SpeechReel::whole(&samples),
-        };
+        // and the captions are timed by it - unless the detector's answer
+        // cannot be trusted to hold all of the speech (`Doubt`), when
+        // whisper hears the whole of the sound. A clip that is silence
+        // throughout has nothing to caption: whisper given silence alone is
+        // where "thanks for watching" came from.
+        let (reel, speech) = hear(
+            &samples,
+            request
+                .speech
+                .clone()
+                .or_else(|| speech_spans(dirs, &samples, threads)),
+            recipe,
+        );
         if reel.samples.is_empty() {
-            log::info!(
-                "transcribe: no speech heard in {:.1} s of sound",
-                samples.len() as f64 / f64::from(SAMPLE_RATE)
-            );
             return Ok(Vec::new());
         }
-        let speech = speech.unwrap_or_default();
-        if recipe.speech_only {
-            log::info!(
-                "transcribe: {:.1} s of speech in {} piece(s), of {:.1} s of sound",
-                reel.seconds(),
-                reel.pieces.len(),
-                samples.len() as f64 / f64::from(SAMPLE_RATE)
-            );
-        }
 
+        // The GPU only where whisper's kernels are written for it; see
+        // `whisper_gpu`. An Intel Mac's crashed here (#758).
+        let gpu = recipe.gpu && whisper_gpu().is_ok();
         let mut loaded = self
             .model
             .lock()
             .map_err(|_| "transcriber state poisoned".to_owned())?;
-        if loaded
-            .as_ref()
-            .is_none_or(|model| model.id != request.model_id || model.gpu != recipe.gpu)
+
+        // The language. An English-only model asked for "auto" still runs
+        // the detection, over a vocabulary it was never trained on, and
+        // "hears" Thai at one percent - so it is simply told English. A
+        // multilingual one is told the language asked for, or hears it
+        // over the speech here; left to itself, whisper hears it once from
+        // the first thirty seconds of whatever it is given, which in a
+        // video is as often the intro music as anyone talking. With the
+        // fast model chosen, the smallest multilingual whisper model on
+        // disk listens for it; with none, the fast model hears it itself.
+        let mut language: Option<&'static str> = if !fast_chosen && english_only(&request.model_id)
         {
-            // Load before overwriting: a failed load keeps the old model.
-            progress(JobStage::Loading);
-            cpu_backend()?;
-            let mut context_params = WhisperContextParameters::default();
-            if !recipe.gpu {
-                context_params.use_gpu(false);
+            Some("en")
+        } else {
+            asked
+        };
+        if language.is_none() && recipe.detect_over_speech {
+            let listener = if fast_chosen {
+                smallest_multilingual(dirs)
+            } else {
+                Some(request.model_id.clone())
+            };
+            if let Some(id) = listener {
+                let context = load_whisper(&mut loaded, dirs, &id, gpu, &mut progress)?;
+                language = Some(if context.is_multilingual() {
+                    let mut state = context
+                        .create_state()
+                        .map_err(|error| format!("could not start transcribing: {error}"))?;
+                    let code = detect_language(&mut state, &reel.samples, threads)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Halt::Cancelled);
+                    }
+                    code
+                } else {
+                    "en"
+                });
             }
-            let context = WhisperContext::new_with_params(&model_path, context_params)
-                .map_err(|error| format!("could not load the model: {error}"))?;
-            *loaded = Some(LoadedModel {
-                id: request.model_id.clone(),
-                gpu: recipe.gpu,
-                context,
-            });
         }
-        let context = &loaded.as_ref().expect("model loaded above").context;
+
+        if fast_hears(dirs, fast_chosen, language) {
+            drop(loaded);
+            return run_fast(dirs, &reel, &speech, language, &cancel, &mut progress);
+        }
+
+        let whisper_id = if fast_chosen {
+            best_whisper_for(dirs, language).ok_or_else(|| {
+                format!(
+                    "captions in {} need a model that hears it - download one in Settings > Transcriber",
+                    language_name(language)
+                )
+            })?
+        } else {
+            request.model_id.clone()
+        };
+        let context = load_whisper(&mut loaded, dirs, &whisper_id, gpu, &mut progress)?;
         let mut state = context
             .create_state()
-            .map_err(|error| format!("could not start whisper: {error}"))?;
+            .map_err(|error| format!("could not start transcribing: {error}"))?;
 
         // Whisper calls back as it starts each window, with how far into
         // the sound it is; the window it starts reads thirty seconds more.
@@ -917,25 +1283,10 @@ impl Transcriber {
             next: window,
         });
 
-        // The language. An English-only model asked for "auto" still runs
-        // the detection, over a vocabulary it was never trained on, and
-        // "hears" Thai at one percent - so it is simply told English. A
-        // multilingual one is told the language asked for, or hears it
-        // over the speech here; left to itself, whisper hears it once from
-        // the first thirty seconds of whatever it is given, which in a
-        // video is as often the intro music as anyone talking.
         let language: &'static str = if !context.is_multilingual() {
             "en"
-        } else if let Some(code) = asked {
-            code
-        } else if recipe.detect_over_speech {
-            let code = detect_language(&mut state, &reel.samples, threads)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("transcription cancelled".to_owned());
-            }
-            code
         } else {
-            "auto"
+            language.unwrap_or("auto")
         };
 
         let strategy = if recipe.beam > 1 {
@@ -956,6 +1307,9 @@ impl Transcriber {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        // Each token timed in what whisper heard, so its words are: what
+        // lays whisper's captions the way every other recogniser's are.
+        params.set_token_timestamps(true);
         params.set_suppress_blank(true);
         // Non-speech tokens are left to whisper: "[Music]", "(tepuk
         // tangan)" and "♪" are how it says what it hears is not words,
@@ -1004,12 +1358,12 @@ impl Transcriber {
         // told transcription failed when they had stopped it (#388).
         if let Err(error) = run {
             if cancel.load(Ordering::Relaxed) {
-                return Err("transcription cancelled".to_owned());
+                return Err(Halt::Cancelled);
             }
-            return Err(format!("transcription failed: {error}"));
+            return Err(format!("transcription failed: {error}").into());
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err("transcription cancelled".to_owned());
+            return Err(Halt::Cancelled);
         }
 
         let eot = context.token_eot();
@@ -1025,28 +1379,439 @@ impl Transcriber {
             let start = reel.to_source(segment.start_timestamp() as f64 / 100.0);
             let end = reel.to_source(segment.end_timestamp() as f64 / 100.0);
             let (start, end) = on_speech(start, end, &speech);
-            let mut text = segment.to_str_lossy().ok()?.trim().to_owned();
-            if recipe.prune {
-                text = unloop(&text);
-            }
-            keep_segment(start, end, text)
+            let text = segment.to_str_lossy().ok()?.trim().to_owned();
+            // Its words, timed by whisper's own tokens; the special ones
+            // (timestamps and the rest) sit past end-of-text.
+            let tokens: Vec<HeardToken> = (0..segment.n_tokens())
+                .filter_map(|index| segment.get_token(index))
+                .filter_map(|token| {
+                    let data = token.token_data();
+                    (data.id < eot).then_some(HeardToken {
+                        bytes: token.to_bytes().ok()?.to_vec(),
+                        t0: data.t0,
+                        t1: data.t1,
+                        p: data.p,
+                    })
+                })
+                .collect();
+            let heard: Vec<Word> = token_words(&tokens)
+                .into_iter()
+                .map(|word| {
+                    let from = reel.to_source(word.start).clamp(start, end.max(start));
+                    let to = reel.to_source(word.end).clamp(from, end.max(from));
+                    Word {
+                        start: from,
+                        end: to,
+                        ..word
+                    }
+                })
+                .collect();
+            let unlooped = if recipe.prune {
+                unloop(&text)
+            } else {
+                text.clone()
+            };
+            let mut line = keep_segment(start, end, unlooped)?;
+            line.words = if line.text == text && timed_well(&heard, &line.text) {
+                heard
+            } else {
+                // Whisper's token times are missing, out of order, or for
+                // words a loop taken out no longer has: the line's time is
+                // spread over its words by their length instead.
+                spread(line.start, line.end, &line.text)
+            };
+            Some(line)
         });
         let lines: Vec<Segment> = lines.collect();
-        Ok(if recipe.prune {
+        let lines = if recipe.prune {
             drop_repeats(lines)
         } else {
             lines
-        })
+        };
+        // Laid out as every recogniser's words are.
+        let words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
+        Ok(captions(&words, Layout::default()))
     }
+
     /// Asks the running transcription to stop at its next check.
     pub fn cancel(&self) {
         self.gate.cancel();
+        // And one in a worker of the window's, which this gate does not see.
+        crate::apart::cancel();
     }
 
     /// Whether a transcription is running.
     pub fn is_busy(&self) -> bool {
         self.gate.is_busy()
     }
+}
+
+/// `path`'s sound from `start` for `window` seconds (to its end with
+/// none), from audio stream `stream` (`None`, the first), as 16 kHz mono
+/// floats: what every recogniser hears.
+pub(crate) fn read_16k(
+    path: &str,
+    start: f64,
+    window: Option<f64>,
+    stream: Option<u32>,
+) -> Result<Vec<f32>, String> {
+    let mut decoder = AudioDecoder::open(
+        path,
+        &AudioOptions {
+            start: Some(start),
+            duration: window,
+            filters: Vec::new(),
+            rate: SAMPLE_RATE,
+            channels: 1,
+            format: SampleFormat::F32,
+            stream: stream.map(|index| index as usize),
+            stretch: None,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    decoder.collect_f32().map_err(|error| error.to_string())
+}
+
+/// Loads whisper model `id` into `loaded` unless it is there already, on
+/// the GPU or not as `gpu` says, and hands back its context. A failed load
+/// keeps the model that was there.
+fn load_whisper<'a>(
+    loaded: &'a mut Option<LoadedModel>,
+    dirs: &AppDirs,
+    id: &str,
+    gpu: bool,
+    progress: &mut dyn FnMut(JobStage),
+) -> Result<&'a WhisperContext, Halt> {
+    if loaded
+        .as_ref()
+        .is_none_or(|model| model.id != id || model.gpu != gpu)
+    {
+        progress(JobStage::Loading);
+        cpu_backend()?;
+        let path = model_file(dirs, id)?;
+        let mut context_params = WhisperContextParameters::default();
+        context_params.use_gpu(gpu);
+        let context = WhisperContext::new_with_params(&path, context_params)
+            .map_err(|error| format!("could not load the model: {error}"))?;
+        *loaded = Some(LoadedModel {
+            id: id.to_owned(),
+            gpu,
+            context,
+        });
+    }
+    Ok(&loaded.as_ref().expect("model loaded above").context)
+}
+
+/// Whether whisper model `id` is on disk.
+fn whisper_installed(dirs: &AppDirs, id: &str) -> bool {
+    model_file(dirs, id).is_ok_and(|path| path.is_file())
+}
+
+/// The smallest multilingual whisper model on disk: the cheapest ear for
+/// which language is spoken.
+fn smallest_multilingual(dirs: &AppDirs) -> Option<String> {
+    KNOWN_MODELS
+        .iter()
+        .find(|model| !model.english_only && whisper_installed(dirs, model.id))
+        .map(|model| model.id.to_owned())
+}
+
+/// The best whisper model on disk for `language`: the largest that hears
+/// it, an English-only one only for English.
+fn best_whisper_for(dirs: &AppDirs, language: Option<&str>) -> Option<String> {
+    KNOWN_MODELS
+        .iter()
+        .rev()
+        .filter(|model| !model.english_only || language == Some("en"))
+        .find(|model| whisper_installed(dirs, model.id))
+        .map(|model| model.id.to_owned())
+}
+
+/// A language's own name, for a message; "this language" for none.
+fn language_name(code: Option<&str>) -> &'static str {
+    code.and_then(|code| LANGUAGES.iter().find(|(known, _)| *known == code))
+        .map_or("this language", |(_, name)| name)
+}
+
+/// Whether model `id` is the fast model.
+fn is_fast(id: &str) -> bool {
+    #[cfg(feature = "parakeet")]
+    {
+        id == crate::parakeet::ID
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+/// Whether the fast model is on disk.
+fn fast_installed(dirs: &AppDirs) -> bool {
+    #[cfg(feature = "parakeet")]
+    {
+        crate::parakeet::installed(dirs)
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = dirs;
+        false
+    }
+}
+
+/// Whether the fast model hears this run: it is on disk, and the language
+/// is one it hears - or, with none known, it was the model chosen. It is
+/// many times faster than whisper and times every word, so it hears every
+/// language it can, whichever model was chosen; whisper hears the rest.
+fn fast_hears(dirs: &AppDirs, fast_chosen: bool, language: Option<&str>) -> bool {
+    #[cfg(feature = "parakeet")]
+    {
+        fast_installed(dirs) && language.map_or(fast_chosen, crate::parakeet::covers)
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = (dirs, fast_chosen, language);
+        false
+    }
+}
+
+/// Which model will hear a run that asks for `model` in `language`, and
+/// whether its words are timed well enough to cut by: the fast model times
+/// each word to a few hundredths of a second. Whisper times a line well
+/// and its words roughly - on a test line it gave four words no length at
+/// all - which a caption forgives and a cut does not.
+pub fn hearing(dirs: &AppDirs, model: &str, language: Option<&str>) -> (String, bool) {
+    let language = language.filter(|code| !code.is_empty() && *code != "auto");
+    #[cfg(feature = "parakeet")]
+    if fast_hears(dirs, is_fast(model), language) {
+        return (crate::parakeet::ID.to_owned(), true);
+    }
+    let _ = (dirs, language);
+    (model.to_owned(), false)
+}
+
+/// The fast model's row in Settings, where the build has it.
+fn fast_model_status(dirs: &AppDirs) -> Option<ModelStatus> {
+    #[cfg(feature = "parakeet")]
+    {
+        Some(ModelStatus {
+            id: crate::parakeet::ID.to_owned(),
+            label: "Fast, 25 languages".to_owned(),
+            blurb: "Quick captions with punctuation, every word timed: English and 24 European languages."
+                .to_owned(),
+            english_only: false,
+            size_bytes: crate::parakeet::BYTES,
+            downloaded: crate::parakeet::installed(dirs),
+        })
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = dirs;
+        None
+    }
+}
+
+/// The fast model over `reel`: its words timed in the sound, those heard
+/// in the quiet before a stretch of `speech` moved on to where it begins
+/// ([`settle`](crate::words::settle)), laid into captions. Progress is the share of the speech heard - seconds of it
+/// done over the seconds the voice detector found - and the step under way
+/// is the next window's worth.
+#[cfg(feature = "parakeet")]
+fn run_fast(
+    dirs: &AppDirs,
+    reel: &SpeechReel<'_>,
+    speech: &[(f64, f64)],
+    language: Option<&str>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(JobStage),
+) -> Result<Vec<Segment>, Halt> {
+    let mut model = crate::parakeet::Parakeet::open(dirs, &mut || progress(JobStage::Loading))?;
+    let total = reel.seconds().max(1e-6);
+    let share = |seconds: f64| (seconds / total).clamp(0.0, 1.0) as f32;
+    progress(JobStage::Working {
+        done: 0.0,
+        next: share(crate::parakeet::WINDOW),
+    });
+    let started = std::time::Instant::now();
+    let words = model.recognise(&reel.samples, language, cancel, &mut |heard| {
+        progress(JobStage::Working {
+            done: share(heard),
+            next: share(heard + crate::parakeet::WINDOW),
+        })
+    })?;
+    log::info!(
+        "transcribe: the fast model heard {} word(s) in {total:.1} s of speech in {:.1} s",
+        words.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let mut words: Vec<Word> = words
+        .into_iter()
+        .map(|word| {
+            let start = reel.to_source(word.start);
+            let end = reel.to_source(word.end).max(start);
+            Word { start, end, ..word }
+        })
+        .collect();
+    crate::words::settle(&mut words, speech);
+    Ok(captions(&words, Layout::default()))
+}
+
+#[cfg(not(feature = "parakeet"))]
+fn run_fast(
+    _dirs: &AppDirs,
+    _reel: &SpeechReel<'_>,
+    _speech: &[(f64, f64)],
+    _language: Option<&str>,
+    _cancel: &AtomicBool,
+    _progress: &mut dyn FnMut(JobStage),
+) -> Result<Vec<Segment>, Halt> {
+    Err("this build has no fast captions model".into())
+}
+
+/// One of whisper's tokens of text, as it heard it: its bytes - part of
+/// a character, at times - when it is said, in centiseconds of what
+/// whisper heard, and how sure whisper was of it.
+struct HeardToken {
+    bytes: Vec<u8>,
+    t0: i64,
+    t1: i64,
+    p: f32,
+}
+
+/// Whisper's tokens as words: a token that starts with a space starts a
+/// word, and one that does not goes on with the word before - the pieces
+/// of a long word, and the punctuation after one. A run of them in a
+/// script written without spaces is then parted into its own words (see
+/// [`word_spans`]). A word runs from its first token's start to its last's
+/// end, in seconds of what whisper heard, as sure as its tokens were on
+/// average; its bytes are read as text once whole, so a character split
+/// over two tokens is one again. A word with no letter or digit in it
+/// ("-", "...") goes with the word before it.
+fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
+    let mut runs: Vec<Vec<&HeardToken>> = Vec::new();
+    for token in tokens {
+        let starts = token
+            .bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_whitespace());
+        match runs.last_mut() {
+            Some(run) if !starts => run.push(token),
+            _ => runs.push(vec![token]),
+        }
+    }
+    let mut words: Vec<Word> = Vec::with_capacity(runs.len());
+    for word in runs.iter().flat_map(|run| run_words(run)) {
+        match words.last_mut() {
+            Some(last) if !word.text.chars().any(char::is_alphanumeric) => {
+                if spaced(&last.text, &word.text) {
+                    last.text.push(' ');
+                }
+                last.text.push_str(&word.text);
+                last.end = last.end.max(word.end);
+            }
+            _ => words.push(word),
+        }
+    }
+    words
+}
+
+/// The words of a run of tokens with no space between them: one, or in a
+/// script written without spaces as many as a dictionary finds in it, each
+/// timed by the tokens its characters came in.
+fn run_words(run: &[&HeardToken]) -> Vec<Word> {
+    let bytes: Vec<u8> = run.iter().flat_map(|token| token.bytes.clone()).collect();
+    let text = String::from_utf8_lossy(&bytes);
+    let spans = word_spans(&text);
+    // Where each character starts, as a share of the text's bytes: the
+    // bytes as read, which are the tokens' own but for a broken character.
+    let starts: Vec<usize> = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([text.len()])
+        .collect();
+    let whole = spans.len() == 1;
+    spans
+        .into_iter()
+        .map(|(word, from, to)| {
+            let (from, to) = (starts[from as usize], starts[to as usize]);
+            let (mut start, mut end) = (f64::INFINITY, 0.0_f64);
+            let (mut sure, mut count) = (0.0, 0);
+            let mut at = 0;
+            for token in run {
+                let next = at + token.bytes.len();
+                if whole || (at < to && next > from) {
+                    // The part of the token that is this word's.
+                    let (t0, t1) = (token.t0 as f64, token.t1.max(token.t0) as f64);
+                    let share = |byte: usize| {
+                        let into = byte.saturating_sub(at) as f64;
+                        t0 + (t1 - t0) * (into / token.bytes.len().max(1) as f64).min(1.0)
+                    };
+                    let (first, last) = if whole {
+                        (t0, t1)
+                    } else {
+                        (share(from), share(to))
+                    };
+                    start = start.min(first);
+                    end = end.max(last);
+                    sure += token.p;
+                    count += 1;
+                }
+                at = next;
+            }
+            let start = if start.is_finite() { start } else { end };
+            Word {
+                start: start / 100.0,
+                end: end.max(start) / 100.0,
+                text: word,
+                confidence: (sure / count.max(1) as f32).clamp(0.0, 1.0),
+                keyword: false,
+            }
+        })
+        .collect()
+}
+
+/// Whether `words` are the line's words, timed in order: each starting no
+/// earlier than the one before, and not all at one moment.
+fn timed_well(words: &[Word], line: &str) -> bool {
+    let dense = |text: &str| -> String { text.split_whitespace().collect() };
+    let said: String = words.iter().map(|word| dense(&word.text)).collect();
+    let same = said == dense(line);
+    let ordered = words.windows(2).all(|pair| pair[1].start >= pair[0].start);
+    let spread = match (words.first(), words.last()) {
+        (Some(first), Some(last)) => last.end > first.start,
+        _ => false,
+    };
+    same && ordered && spread
+}
+
+/// A line's words timed by guess: `start` to `end` shared out among them
+/// by their length, one after the other. For a line whose words whisper
+/// did not time.
+fn spread(start: f64, end: f64, line: &str) -> Vec<Word> {
+    let words = word_spans(line);
+    let total: u32 = words.iter().map(|(_, from, to)| to - from).sum();
+    let span = (end - start).max(0.0);
+    let mut at = start;
+    let mut out: Vec<Word> = words
+        .into_iter()
+        .map(|(text, from, to)| {
+            let share = span * f64::from(to - from) / f64::from(total.max(1));
+            let timed = Word {
+                start: at,
+                end: at + share,
+                text,
+                confidence: 0.5,
+                keyword: false,
+            };
+            at += share;
+            timed
+        })
+        .collect();
+    // The last ends where the line does, whatever the sums rounded to.
+    if let Some(last) = out.last_mut() {
+        last.end = end.max(last.start);
+    }
+    out
 }
 
 /// Whisper marks silence and music with bracketed stage directions
@@ -1059,7 +1824,12 @@ fn keep_segment(start: f64, end: f64, text: String) -> Option<Segment> {
     if direction || !text.chars().any(char::is_alphanumeric) {
         return None;
     }
-    (end > start).then_some(Segment { start, end, text })
+    (end > start).then_some(Segment {
+        start,
+        end,
+        text,
+        words: Vec::new(),
+    })
 }
 
 /// Whisper's own lines for what is not speech: a window it gives better
@@ -1081,7 +1851,7 @@ fn asked_language(code: Option<&str>) -> Result<Option<&'static str>, String> {
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(code))
         .map(|(known, _)| Some(*known))
-        .ok_or_else(|| format!("whisper does not know the language {code:?}"))
+        .ok_or_else(|| format!("captions do not support the language {code:?}"))
 }
 
 /// How many thirty-second stretches of the speech its language is heard
@@ -1262,6 +2032,93 @@ fn drop_repeats(lines: Vec<Segment>) -> Vec<Segment> {
 mod tests {
     use super::*;
 
+    fn token(text: &[u8], t0: i64, t1: i64) -> HeardToken {
+        HeardToken {
+            bytes: text.to_vec(),
+            t0,
+            t1,
+            p: 0.5,
+        }
+    }
+
+    /// Chinese has no spaces for a token to start with: a run of tokens is
+    /// parted into its words, each timed by the tokens it came in.
+    #[test]
+    fn a_run_without_spaces_is_words_timed_by_their_tokens() {
+        let words = token_words(&[
+            token("今天".as_bytes(), 0, 40),
+            token("天气很好".as_bytes(), 40, 120),
+            token("，".as_bytes(), 120, 130),
+            token("我们去".as_bytes(), 130, 190),
+            token("公园".as_bytes(), 190, 240),
+            token("。".as_bytes(), 240, 250),
+        ]);
+        let text: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(text, ["今天", "天气", "很好，", "我们", "去", "公园。"]);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(words[0].end, 0.4) && near(words[1].start, 0.4));
+        assert!(near(words[1].end, 0.8), "half way through its token");
+        assert!(near(words[2].end, 1.3), "its comma is part of it");
+        assert!(near(words[5].start, 1.9) && near(words[5].end, 2.5));
+        assert!(timed_well(&words, "今天天气很好，我们去公园。"));
+    }
+
+    /// A word is its tokens, from the first's start to the last's end: the
+    /// pieces of a long word, the punctuation after it, and a character
+    /// split over two tokens are one word again.
+    #[test]
+    fn whisper_s_tokens_are_merged_into_timed_words() {
+        let e_acute = "é".as_bytes();
+        let words = token_words(&[
+            token(b" Hel", 0, 20),
+            token(b"lo", 20, 35),
+            token(b",", 35, 36),
+            token(b" caf", 50, 70),
+            token(&e_acute[..1], 70, 75),
+            token(&e_acute[1..], 75, 80),
+            token(b" -", 85, 86),
+            token(b" ok.", 90, 120),
+        ]);
+        let got: Vec<(&str, f64, f64)> = words
+            .iter()
+            .map(|word| (word.text.as_str(), word.start, word.end))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Hello,", 0.0, 0.36),
+                ("café -", 0.5, 0.86),
+                ("ok.", 0.9, 1.2)
+            ]
+        );
+        assert!(timed_well(&words, "Hello, café - ok."));
+        assert!(!timed_well(&words, "Hello, café ok."), "other words");
+        assert!(token_words(&[]).is_empty());
+    }
+
+    /// A line whisper did not time has its time shared out by length.
+    #[test]
+    fn an_untimed_line_is_spread_over_its_words() {
+        let words = spread(1.0, 3.0, "ab abcdef ab");
+        let want = [(1.0, 1.4), (1.4, 2.6), (2.6, 3.0)];
+        assert_eq!(words.len(), 3);
+        for (word, (start, end)) in words.iter().zip(want) {
+            assert!((word.start - start).abs() < 1e-9 && (word.end - end).abs() < 1e-9);
+        }
+        assert_eq!(words[2].end, 3.0);
+        let stuck = vec![
+            Word {
+                start: 1.0,
+                end: 1.0,
+                text: "a".into(),
+                confidence: 1.0,
+                keyword: false,
+            };
+            2
+        ];
+        assert!(!timed_well(&stuck, "a a"), "all at one moment");
+    }
+
     /// Prints the captions a downloaded model makes of a file, for timing
     /// them by hand against the speech: `CONCAT_CAPTION_FILE=talk.wav
     /// CONCAT_CAPTION_MODEL=base.en cargo test -p concat-speech --
@@ -1271,6 +2128,10 @@ mod tests {
     fn captions_of_a_file() {
         let path = std::env::var("CONCAT_CAPTION_FILE").expect("CONCAT_CAPTION_FILE");
         let model_id = std::env::var("CONCAT_CAPTION_MODEL").unwrap_or("base.en".to_owned());
+        // The log beside the captions: what the speech detector kept, and
+        // whether its answer was taken.
+        let _ = log::set_logger(&super::accuracy::Stderr)
+            .map(|()| log::set_max_level(log::LevelFilter::Info));
         let dirs = AppDirs::locate().expect("app dirs");
         // Past the end is fine: the decoder stops where the sound does.
         let window = 3600.0;
@@ -1284,6 +2145,7 @@ mod tests {
                     window,
                     model_id,
                     language: std::env::var("CONCAT_CAPTION_LANGUAGE").ok(),
+                    speech: None,
                 },
                 |_| {},
             )
@@ -1293,6 +2155,12 @@ mod tests {
                 "{:7.2} {:7.2}  {}",
                 segment.start, segment.end, segment.text
             );
+            for word in &segment.words {
+                println!(
+                    "            {:7.2} {:7.2}  {}",
+                    word.start, word.end, word.text
+                );
+            }
         }
     }
 
@@ -1349,9 +2217,107 @@ mod tests {
             std::env::temp_dir().join(format!("concat-whisper-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         let status = Transcriber::status(&AppDirs::under(&scratch)).expect("status");
-        assert_eq!(status.models.len(), KNOWN_MODELS.len());
+        assert_eq!(
+            status.models.len(),
+            KNOWN_MODELS.len() + usize::from(cfg!(feature = "parakeet"))
+        );
         assert!(status.models.iter().all(|model| !model.downloaded));
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A folder of its own with a file standing where the first model of
+    /// the table would be, and a request for a clip under a folder named
+    /// `cancelled` in it: enough for a run to get as far as reading the
+    /// clip's sound, which is as far as these tests take one. The stand-in
+    /// is never opened as a model.
+    fn a_clip_under_a_folder_named_cancelled(tag: &str) -> (PathBuf, AppDirs, TranscribeRequest) {
+        let scratch =
+            std::env::temp_dir().join(format!("concat-whisper-halt-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join("cancelled")).expect("a temp dir");
+        let dirs = AppDirs::under(&scratch);
+        let model = KNOWN_MODELS[0].id;
+        std::fs::write(
+            model_file(&dirs, model).expect("a known model"),
+            b"stand-in",
+        )
+        .expect("the stand-in");
+        let request = TranscribeRequest {
+            path: scratch
+                .join("cancelled")
+                .join("take.wav")
+                .to_string_lossy()
+                .into_owned(),
+            audio_stream: None,
+            source_start: 0.0,
+            window: 1.0,
+            model_id: model.to_owned(),
+            language: None,
+            speech: None,
+        };
+        (scratch, dirs, request)
+    }
+
+    #[test]
+    fn a_clip_that_cannot_be_read_under_a_folder_named_cancelled_is_a_failure() {
+        let (scratch, dirs, request) = a_clip_under_a_folder_named_cancelled("unread");
+        let transcriber = Transcriber::new();
+        // There is no take.wav.
+        let failed = transcriber
+            .transcribe(&dirs, &request, |_| {})
+            .expect_err("there is no sound to read");
+        assert!(!failed.is_cancelled(), "{failed}");
+        assert!(
+            failed.failure().is_some_and(
+                |message| message.contains("take.wav") && message.contains("cancelled")
+            ),
+            "the failure names the file, folder and all: {failed}"
+        );
+        assert!(!transcriber.is_busy(), "the slot is free again");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_transcription_told_to_stop_ends_as_a_cancel() {
+        let (scratch, dirs, request) = a_clip_under_a_folder_named_cancelled("stopped");
+        // A second of a tone, so there is sound to have read.
+        let tone: Vec<f32> = (0..SAMPLE_RATE)
+            .map(|index| (index as f32 * 0.05).sin() * 0.25)
+            .collect();
+        std::fs::write(&request.path, crate::tts::wav_bytes(&tone, SAMPLE_RATE)).expect("the clip");
+        let transcriber = Arc::new(Transcriber::new());
+        // Stopped as the run says it is reading: the next look at the
+        // flag, once the sound is in, ends it before whisper is asked.
+        let stopper = Arc::clone(&transcriber);
+        let stopped = transcriber.transcribe(&dirs, &request, move |stage| {
+            if stage == JobStage::Reading {
+                stopper.cancel();
+            }
+        });
+        assert!(
+            matches!(stopped, Err(Halt::Cancelled)),
+            "{:?}",
+            stopped.err()
+        );
+        assert!(!transcriber.is_busy(), "the slot is free again");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Whisper is given the GPU only where its kernels are written for it:
+    /// every Apple silicon Mac's GPU is family 7 or newer, so there it is
+    /// taken, and the builds for other systems have none to take. An Intel
+    /// Mac's is refused (#758); no machine here can show that, and the
+    /// reason is in the log line `whisper_gpu` writes.
+    #[test]
+    fn whisper_takes_the_gpu_only_where_its_kernels_are_written_for_it() {
+        cpu_backend().expect("whisper has a CPU");
+        let answer = whisper_gpu();
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let gpu = answer.expect("an Apple silicon GPU runs whisper");
+            assert!(gpu.ends_with(" · Metal"), "{gpu}");
+        } else if !cfg!(target_os = "macos") {
+            assert_eq!(answer, Err("this build has no GPU path".to_owned()));
+        }
     }
 
     /// The list is every language whisper knows, each once, under the
@@ -1426,6 +2392,126 @@ mod tests {
         assert!(close(whole.seconds(), 20.0));
     }
 
+    /// `seconds` of a voice whose syllables are at `db` dBFS: 140 Hz and
+    /// its harmonics, 180 ms on and 70 ms off, each a little louder or
+    /// softer than the last, and a breath of 400 ms every three seconds.
+    fn talk(seconds: f64, db: f32) -> Vec<f32> {
+        let rate = f64::from(SAMPLE_RATE);
+        let mut voice: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|n| {
+                let t = n as f64 / rate;
+                let (syllable, into) = ((t / 0.25) as u64, t % 0.25);
+                if into > 0.18 || t % 3.0 > 2.6 {
+                    return 0.0;
+                }
+                let loudness = 0.6 + 0.4 * ((syllable * 2_654_435_761) % 97) as f32 / 97.0;
+                let envelope = (std::f64::consts::PI * into / 0.18).sin() as f32;
+                let voice: f64 = (1..=6)
+                    .map(|k| (2.0 * std::f64::consts::PI * 140.0 * k as f64 * t).sin() / k as f64)
+                    .sum();
+                loudness * envelope * voice as f32
+            })
+            .collect();
+        let voiced: Vec<f32> = voice.iter().copied().filter(|&s| s != 0.0).collect();
+        let rms = (voiced.iter().map(|s| s * s).sum::<f32>() / voiced.len() as f32).sqrt();
+        let gain = 10f32.powf(db / 20.0) / rms;
+        voice.iter_mut().for_each(|s| *s *= gain);
+        voice
+    }
+
+    /// `seconds` of steady hiss at `db` dBFS.
+    fn hiss(seconds: f64, db: f32) -> Vec<f32> {
+        let gain = 10f32.powf(db / 20.0) * 3f32.sqrt();
+        let mut state: u32 = 0x1234_5678;
+        (0..(seconds * f64::from(SAMPLE_RATE)) as usize)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                gain * ((state >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0)
+            })
+            .collect()
+    }
+
+    /// Two sounds played together.
+    fn mix(mut a: Vec<f32>, b: &[f32]) -> Vec<f32> {
+        for (a, b) in a.iter_mut().zip(b) {
+            *a += b;
+        }
+        a
+    }
+
+    /// #763: 92 s of continuous talk, of which the speech detector on a
+    /// Windows machine heard two short stretches at the start. Its answer
+    /// is not taken: whisper hears all of the sound, and the captions keep
+    /// whisper's own times rather than ones drawn in to spans that missed
+    /// most of the speech.
+    #[test]
+    fn a_detector_that_keeps_a_tenth_of_continuous_talk_is_not_trusted() {
+        let samples = mix(talk(92.0, -20.0), &hiss(92.0, -60.0));
+        let missed = vec![(1.5, 4.3), (6.0, 8.6)];
+        let doubt =
+            Doubt::of(&samples, &missed, &SpeechReel::cut(&samples, &missed)).expect("in doubt");
+        assert!(doubt.thrown > 40.0 && doubt.kept < 10.0, "{doubt:?}");
+        let (reel, speech) = hear(&samples, Some(missed), Recipe::SHIPPED);
+        assert_eq!(
+            reel.pieces,
+            [Piece {
+                at: 0,
+                from: 0,
+                len: samples.len()
+            }]
+        );
+        assert!(speech.is_empty());
+    }
+
+    /// What the detector is for: the silences cut, a music sting between
+    /// two stretches of talk left out, and a steady fan under the voice
+    /// not taken for speech it missed. Its answer stands.
+    #[test]
+    fn a_detector_that_cuts_silence_a_sting_and_a_fan_is_trusted() {
+        let mut samples = hiss(3.0, -70.0);
+        samples.extend(talk(17.0, -20.0));
+        samples.extend(hiss(6.0, -70.0));
+        samples.extend(hiss(4.0, -20.0));
+        samples.extend(talk(30.0, -20.0));
+        samples.extend(hiss(5.0, -70.0));
+        let spans = vec![(3.0, 20.0), (30.0, 60.0)];
+        assert_eq!(
+            Doubt::of(&samples, &spans, &SpeechReel::cut(&samples, &spans)),
+            None
+        );
+        let (reel, speech) = hear(&samples, Some(spans.clone()), Recipe::SHIPPED);
+        assert_eq!(reel.pieces.len(), 2);
+        assert!(reel.seconds() < 55.0);
+        assert_eq!(speech, spans);
+
+        // Twenty seconds of talk, then a minute of a fan 18 dB under it.
+        let mut fan = mix(talk(20.0, -20.0), &hiss(20.0, -38.0));
+        fan.extend(hiss(60.0, -38.0));
+        let spans = vec![(0.0, 20.0)];
+        let (reel, _) = hear(&fan, Some(spans), Recipe::SHIPPED);
+        assert!(reel.seconds() < 25.0);
+    }
+
+    /// No speech heard in silence or a room's tone is nothing to caption;
+    /// no speech heard in any sound louder than that - a minute of talk, or
+    /// a steady bed a voice may lie under - is not taken, and whisper hears
+    /// the whole of it.
+    #[test]
+    fn no_speech_heard_is_taken_only_of_a_quiet_sound() {
+        for quiet in [hiss(60.0, -65.0), vec![0.0; 30 * SAMPLE_RATE as usize]] {
+            let (reel, _) = hear(&quiet, Some(Vec::new()), Recipe::SHIPPED);
+            assert!(reel.samples.is_empty());
+        }
+        for sound in [
+            mix(talk(60.0, -20.0), &hiss(60.0, -60.0)),
+            // Steady and loud: the bed a voice 18 dB under it was lost in.
+            hiss(60.0, -30.0),
+        ] {
+            let (reel, _) = hear(&sound, Some(Vec::new()), Recipe::SHIPPED);
+            assert_eq!(reel.samples.len(), sound.len());
+        }
+    }
+
     #[test]
     fn a_loop_inside_a_line_is_said_once() {
         assert_eq!(
@@ -1452,6 +2538,7 @@ mod tests {
             start,
             end: start + 1.0,
             text: text.to_owned(),
+            words: Vec::new(),
         };
         let kept = drop_repeats(vec![
             line(0.0, "Yes."),
@@ -1525,7 +2612,7 @@ mod accuracy {
     }
 
     /// The log, on stderr, so the language heard shows beside the numbers.
-    struct Stderr;
+    pub(super) struct Stderr;
     impl log::Log for Stderr {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
             metadata.level() <= log::max_level()
@@ -1625,6 +2712,7 @@ mod accuracy {
                         window: 3600.0,
                         model_id: model.to_owned(),
                         language,
+                        speech: None,
                     };
                     // The model's load is timed apart from the work: it is
                     // paid once per session, not per run.
@@ -1641,7 +2729,7 @@ mod accuracy {
                                         *end = Some(Instant::now());
                                     }
                                 }
-                                JobStage::Reading => {}
+                                JobStage::Reading | JobStage::Fetching { .. } => {}
                             }
                         })
                         .expect("transcribes");
@@ -1664,6 +2752,7 @@ mod accuracy {
                             channels: 1,
                             format: SampleFormat::F32,
                             stream: None,
+                            stretch: None,
                         },
                     )
                     .and_then(|mut decoder| decoder.collect_f32())
@@ -1694,14 +2783,17 @@ mod accuracy {
 mod real_audio {
     use super::*;
 
-    /// The whole path through whisper on a real file with a downloaded
-    /// model - the thing the unit tests cannot cover, and what the abort
-    /// hook broke. Ignored: it wants the app's model directory and a file
-    /// named in CONCAT_TRANSCRIBE_AUDIO.
+    /// The whole path through a recogniser on a real file with a
+    /// downloaded model - the thing the unit tests cannot cover, and what
+    /// the abort hook broke. Ignored: it wants the app's model directory
+    /// and a file named in CONCAT_TRANSCRIBE_AUDIO. CONCAT_TRANSCRIBE_MODEL
+    /// picks the model (tiny.en by default, `parakeet-tdt-0.6b-v3` for the
+    /// fast one), CONCAT_TRANSCRIBE_WINDOW the seconds heard (30), and
+    /// CONCAT_TRANSCRIBE_CPU keeps whisper on the CPU.
     ///
     ///   CONCAT_TRANSCRIBE_AUDIO=speech.wav cargo test -p concat-speech -- --ignored real_audio
     #[test]
-    #[ignore = "needs a downloaded tiny.en and CONCAT_TRANSCRIBE_AUDIO"]
+    #[ignore = "needs a downloaded model and CONCAT_TRANSCRIBE_AUDIO"]
     fn transcribes_a_file_with_the_installed_model() {
         let Ok(audio) = std::env::var("CONCAT_TRANSCRIBE_AUDIO") else {
             eprintln!("CONCAT_TRANSCRIBE_AUDIO not set; nothing to transcribe");
@@ -1713,15 +2805,41 @@ mod real_audio {
             path: audio,
             audio_stream: None,
             source_start: 0.0,
-            window: 30.0,
-            model_id: "tiny.en".to_owned(),
+            window: std::env::var("CONCAT_TRANSCRIBE_WINDOW")
+                .ok()
+                .and_then(|seconds| seconds.parse().ok())
+                .unwrap_or(30.0),
+            model_id: std::env::var("CONCAT_TRANSCRIBE_MODEL")
+                .unwrap_or_else(|_| "tiny.en".to_owned()),
             language: None,
+            speech: None,
+        };
+        let started = std::time::Instant::now();
+        // CONCAT_TRANSCRIBE_CPU keeps whisper off the GPU, as it runs on
+        // most machines.
+        let recipe = Recipe {
+            gpu: std::env::var_os("CONCAT_TRANSCRIBE_CPU").is_none(),
+            ..Recipe::SHIPPED
         };
         let segments = transcriber
-            .transcribe(&dirs, &request, |stage| eprintln!("{stage:?}"))
+            .run(&dirs, &request, recipe, move |stage| {
+                eprintln!("{:6.2} s {stage:?}", started.elapsed().as_secs_f64())
+            })
             .expect("transcription");
+        eprintln!(
+            "{} heard {} s in {:.2} s",
+            request.model_id,
+            request.window,
+            started.elapsed().as_secs_f64()
+        );
         for segment in &segments {
-            eprintln!("{:.2}-{:.2} {}", segment.start, segment.end, segment.text);
+            eprintln!(
+                "{:.2}-{:.2} ({} words) {:?}",
+                segment.start,
+                segment.end,
+                segment.words.len(),
+                segment.text
+            );
         }
         assert!(!segments.is_empty(), "no words heard");
     }

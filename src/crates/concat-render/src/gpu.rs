@@ -33,7 +33,10 @@
 use std::collections::HashMap;
 
 use concat_core::frame::Frame;
-use concat_core::mask::MaskUniform;
+use concat_core::mask::{MaskStack, MaskUniform, StackUniform};
+
+/// What the mask pass's pipeline is cached under.
+const MASK_STACK_KEY: &str = "concat.mask-stack/1";
 use concat_core::shader::{Lut, RevealMap, ShaderPass, TransitionPass};
 use concat_core::timeline::Blend;
 
@@ -156,15 +159,89 @@ fn mask_distance(code: f32, p: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
 }
 
 fn mask_coverage(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, pic: vec2<f32>) -> f32 {
+    return mask_coverage_grown(a, b, c, pic, 0.0);
+}
+
+fn mask_coverage_grown(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, pic: vec2<f32>, grow: f32) -> f32 {
     if (a.x < 0.5) {
         return 1.0;
     }
     let dx = (pic.x - 0.5 - b.x) * c.z;
     let dy = (pic.y - 0.5 - b.y) * c.w;
     let p = vec2<f32>(dx * c.x + dy * c.y, -dx * c.y + dy * c.x);
-    let d = mask_distance(a.x, p, b.zw, a.w);
+    let d = mask_distance(a.x, p, b.zw, a.w) - grow;
     let kept = 1.0 - smoothstep(-a.z * 0.5, a.z * 0.5, d);
     return select(kept, 1.0 - kept, a.y > 0.5);
+}
+"#;
+
+/// A clip's masks drawn into its matte: `concat_core::mask::stack_coverage`
+/// line for line, multiplied with the matte it is given (a cutout's, or
+/// the one white pixel), its coverage in alpha. The layer's draw samples
+/// it as it samples any matte. Bound like an effect pass - the layer at
+/// group 0, the frame block and `Params` at group 1 - so it compiles and
+/// draws through the same pipeline cache.
+const MASK_STACK_WGSL: &str = r#"
+struct Frame {
+    @align(16) size: vec2<f32>,
+    time: f32,
+    intensity: f32,
+    clip_time: f32,
+}
+
+struct Params {
+    header: vec4<f32>,
+    masks: array<vec4<f32>, 32>,
+}
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+@group(1) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(1) var<uniform> params: Params;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
+    let x = f32(i32(index & 1u) * 4 - 1);
+    let y = f32(i32(index >> 1u) * 4 - 1);
+    var out: VsOut;
+    out.position = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let matte = textureSampleLevel(source, source_sampler, in.uv, 0.0).a;
+    let count = i32(round(params.header.x));
+    var kept = 1.0;
+    if (count > 0 && i32(round(params.masks[3].x)) == 1) {
+        kept = 0.0;
+    }
+    for (var i = 0; i < 8; i = i + 1) {
+        if (i >= count) {
+            break;
+        }
+        let a = params.masks[i * 4];
+        let b = params.masks[i * 4 + 1];
+        let c = params.masks[i * 4 + 2];
+        let d = params.masks[i * 4 + 3];
+        let k = mask_coverage_grown(a, b, c, in.uv, d.z);
+        let covered = k * d.y;
+        let mode = i32(round(d.x));
+        if (mode == 1) {
+            kept = kept + covered - kept * covered;
+        } else if (mode == 2) {
+            kept = kept * (1.0 - covered);
+        } else if (mode == 3) {
+            kept = kept * (1.0 - d.y + k * d.y);
+        }
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, matte * kept);
 }
 "#;
 
@@ -285,6 +362,15 @@ const WORK_BYTES: u64 = 8;
 /// one and colours outside Rec. 709 are clipped where they are drawn.
 const WORK_FALLBACK: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// Whether the person, the setting or a start after a failure asked for
+/// software: CONCAT_GPU=software. On a desktop that is no GPU device for
+/// anything - the window, the compositor, the cards, the exports, the
+/// speech and vision models - which each ask here or read the variable
+/// the same way.
+pub fn software_asked() -> bool {
+    std::env::var("CONCAT_GPU").is_ok_and(|value| value.trim().eq_ignore_ascii_case("software"))
+}
+
 /// The longest the compositor waits on its device for one frame, or for
 /// anything else it waits on, before it takes the device for hung. A frame
 /// that has not finished in this long is not going to: an 8 GB card that
@@ -294,6 +380,70 @@ const WORK_FALLBACK: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// device or ends with an error. Thirty seconds is far past the slowest
 /// frame a software adapter draws at 8K.
 pub const DEVICE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The longest one look at the device lasts while a wait goes on. A wait
+/// holds the device's lock for as long as it blocks, and presenting the
+/// window's frame takes that lock outright: one wait of thirty seconds on
+/// a frame that never finished - an effect card, an export's frame on the
+/// window's device - held the window's next frame, and its whole thread,
+/// for all thirty (#994). Waited in looks this short, the window's present
+/// gets in between them, and a hung device costs the window a few
+/// milliseconds a frame rather than its thread.
+const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// How long a frame may be waited for before the [`HangWatch`] is told it
+/// is overdue. Far past any frame a working device draws, and well short
+/// of how long a person whose machine has frozen waits before holding the
+/// power button.
+pub const OVERDUE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Told of frames a device is slow to finish, so that one it never
+/// finished is known on the next start - even when this process does not
+/// live to say so, which is how a device that hangs the whole machine
+/// ends a run (#994). See [`watch_hangs`].
+pub trait HangWatch: Send + Sync {
+    /// A frame on `adapter` has been waited for past [`OVERDUE`] (`begun`),
+    /// or that wait has ended, whichever way (`!begun`). Each begun is
+    /// followed by one end on the same thread, if the process lives.
+    fn overdue(&self, adapter: &str, begun: bool);
+    /// A frame on `adapter` never finished, and the device is given up:
+    /// not within [`DEVICE_WAIT`], or the system `reset` the card under
+    /// it - which another program's work may have caused, and the machine
+    /// lived through. Never for a software adapter.
+    fn hung(&self, adapter: &str, reset: bool);
+}
+
+static HANG_WATCH: std::sync::OnceLock<Box<dyn HangWatch>> = std::sync::OnceLock::new();
+
+/// Makes `watch` the one every compositor in this process tells of frames
+/// it waits too long for. The first call wins; none in the tests, the
+/// command line and the API's own processes, which then keep no record.
+pub fn watch_hangs(watch: Box<dyn HangWatch>) {
+    let _ = HANG_WATCH.set(watch);
+}
+
+/// Adapters a frame never finished on in this process, by name and API;
+/// see [`WgpuCompositor::hung_up`].
+static HUNG: std::sync::Mutex<Vec<(String, wgpu::Backend)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a frame never finished on `adapter` in this process.
+fn hung_in_this_run(adapter: &wgpu::AdapterInfo) -> bool {
+    HUNG.lock().is_ok_and(|hung| {
+        hung.iter()
+            .any(|(name, backend)| *name == adapter.name && *backend == adapter.backend)
+    })
+}
+
+/// What [`HangWatch::overdue`] was told began, told it ended when dropped.
+struct Overdue<'a>(&'a str);
+
+impl Drop for Overdue<'_> {
+    fn drop(&mut self) {
+        if let Some(watch) = HANG_WATCH.get() {
+            watch.overdue(self.0, false);
+        }
+    }
+}
 
 /// The instance flags every device Concat opens is made with: wgpu's
 /// defaults less indirect-call validation, which builds a compute pipeline
@@ -307,6 +457,57 @@ pub fn instance_flags() -> wgpu::InstanceFlags {
     (wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL).with_env()
 }
 
+/// The flags a rung's instance is made with: [`instance_flags`], and on
+/// Windows' software renderer (WARP) shaders compiled without the
+/// compiler's optimisations. Optimised, one of the compositor's shaders
+/// made WARP remove the device on the first frame it drew, every time,
+/// in every build that ships - the tests, built for debugging, compile
+/// unoptimised and never saw it. CI's runner, which has no GPU, showed it:
+/// with calls into the device one thread at a time, the debug layer,
+/// hardware coding and logging each tried on and off, the export drew on
+/// WARP only when the shaders were left unoptimised (#824). WARP compiles
+/// every shader again for the CPU with its own optimiser, so little is
+/// lost. `CONCAT_WARP_SHADERS=optimised`
+/// compiles them as on a GPU, for CI's runs that look for the shader.
+fn rung_flags(software: bool) -> wgpu::InstanceFlags {
+    let flags = instance_flags();
+    if cfg!(windows) && software && !warp_shaders_optimised() {
+        flags | wgpu::InstanceFlags::DEBUG
+    } else {
+        flags
+    }
+}
+
+/// The wgpu instance a device on `rung` is asked of: its APIs, its flags
+/// ([`rung_flags`]), the memory budget, and FXC for DX12's shaders.
+pub(crate) fn instance_for(rung: Rung) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor {
+        backends: rung.backends,
+        flags: rung_flags(rung.software),
+        memory_budget_thresholds: memory_budget(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    // FXC, never wgpu's default `Auto`: Concat ships no dxcompiler.dll,
+    // so `Auto` loads whichever one Windows finds on PATH - Obsidian's or
+    // another Electron app's - and a build that does not match wgpu, or
+    // needs instructions the CPU lacks, kills the process at the first
+    // shader (0xc000001d). FXC is in System32 and is what every machine
+    // without a stray DXC already compiles with (#418). WGPU_DX12_COMPILER
+    // still picks another, for trying DXC on a real GPU (#297).
+    descriptor.backend_options.dx12.shader_compiler =
+        wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
+    wgpu::Instance::new(descriptor)
+}
+
+/// Whether `CONCAT_WARP_SHADERS=optimised` asks for WARP's shaders to be
+/// compiled as a GPU's are; see [`rung_flags`].
+fn warp_shaders_optimised() -> bool {
+    std::env::var("CONCAT_WARP_SHADERS").is_ok_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("optimised") || value.eq_ignore_ascii_case("optimized")
+    })
+}
+
 /// How near its memory budget a device lets Concat go, as Firefox ships it
 /// to every Windows user of WebGPU: past 95% a texture or buffer is refused
 /// with an out-of-memory error, which a composite catches and an export
@@ -314,18 +515,23 @@ pub fn instance_flags() -> wgpu::InstanceFlags {
 /// export answers the same way. Without them an 8 GB card shared by the
 /// window, the decoders and an export at 4K lost its device in the driver
 /// (#223) or hung with no loss reported at all (#297). Only Direct3D 12
-/// and Vulkan read them.
+/// and Vulkan read them, and on Vulkan as Concat's copy of wgpu-hal reads
+/// them: a buffer the CPU writes is gated on the heap it will land in, not
+/// the BAR it would prefer, and the BAR is left out of the loss gate (see
+/// `crate::memory` and src/patches/README.md). Every device says the
+/// figures they read as it opens and at its first refusal.
 pub const MEMORY_BUDGET: wgpu::MemoryBudgetThresholds = wgpu::MemoryBudgetThresholds {
     for_resource_creation: Some(95),
     for_device_loss: Some(99),
 };
 
 /// The budget every device is opened with: [`MEMORY_BUDGET`], unless
-/// `CONCAT_GPU_BUDGET` says otherwise. Some drivers report the budget
-/// wrong - NVIDIA's on Linux has read a nearly idle card as spent, so a
-/// buffer of a few hundred bytes was refused as out of memory, the device
-/// was lost, the next would not open and an export sat at 0% - and the
-/// gates then do harm with nothing to protect. `off` (or `none`, `0`)
+/// `CONCAT_GPU_BUDGET` says otherwise. The published gates refused a
+/// buffer of a few hundred bytes on a nearly idle NVIDIA card on Linux,
+/// over the spent budget of its BAR, which the allocator would have gone
+/// past into system memory; the device was lost, the next would not open
+/// and an export sat at 0% (#746). Patched, that no longer happens, and
+/// this stays the way round any gate that still does harm. `off` (or `none`, `0`)
 /// lifts both and leaves out-of-memory to the driver, which the device-loss
 /// recovery answers as before; a number from 1 to 99 moves the creation
 /// gate there, the loss gate four points above it. Read once, and said in
@@ -461,6 +667,26 @@ fn fs_resolve_tone_mapped(@builtin(position) at: vec4<f32>) -> @location(0) vec4
     let light = to_sdr(colour.rgb * 203.0) / 203.0;
     let clipped = clamp(light, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(pow(clipped, vec3<f32>(1.0 / 2.4)), colour.a);
+}
+
+// A ten-bit SDR file: the eight-bit resolve's gamma, handed back as
+// sixteen-bit integers, so the file's two lower bits are filled from the
+// working space rather than left empty. The second rolls an HDR timeline
+// off first, as `fs_resolve_tone_mapped` does. Opaque, as the files that
+// take them are.
+@fragment
+fn fs_resolve_deep_sdr(@builtin(position) at: vec4<f32>) -> @location(0) vec4<u32> {
+    let colour = textureLoad(picture, vec2<i32>(at.xy), 0);
+    let clipped = clamp(colour.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return deep_out(pow(clipped, vec3<f32>(1.0 / 2.4)));
+}
+
+@fragment
+fn fs_resolve_deep_sdr_tone_mapped(@builtin(position) at: vec4<f32>) -> @location(0) vec4<u32> {
+    let colour = textureLoad(picture, vec2<i32>(at.xy), 0);
+    let light = to_sdr(colour.rgb * 203.0) / 203.0;
+    let clipped = clamp(light, vec3<f32>(0.0), vec3<f32>(1.0));
+    return deep_out(pow(clipped, vec3<f32>(1.0 / 2.4)));
 }
 
 // A frame on a canvas that lets something show through (#456): the working
@@ -645,6 +871,15 @@ fn fs_upload_sdr_wide(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32
     return vec4<f32>(from_2020(lin), colour.a);
 }
 
+// A sixteen-bit SDR frame, on Rec. 709 already: one a ten-bit SDR export
+// drew and hands back to be drawn again (a transition's two sides, a lane
+// laid over another). The eight-bit upload's gamma, nothing more.
+@fragment
+fn fs_upload_sdr_deep(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let colour = deep_at(at);
+    return vec4<f32>(pow(max(colour.rgb, vec3<f32>(0.0)), vec3<f32>(2.4)), colour.a);
+}
+
 // ARIB STD-B67's inverse OETF to scene light, then BT.2100's OOTF for a
 // 1000-nit display (a system gamma of 1.2), which puts HLG's reference
 // white - 75 % of the signal - at 203 nits.
@@ -698,6 +933,155 @@ struct CompiledShader {
     /// For a package drawn in several passes, the pipeline of each stage
     /// before the last, in the pass's order; `pipeline` draws the last.
     stages: Vec<wgpu::RenderPipeline>,
+}
+
+/// Everything a package's pipeline is compiled against, taken from a
+/// compositor by [`WgpuCompositor::forge`]: compiling with it needs no
+/// compositor, and any thread may - wgpu's error scopes are the calling
+/// thread's own, and nothing here touches a queue.
+pub struct ShaderForge {
+    device: wgpu::Device,
+    work: wgpu::TextureFormat,
+    bind_layout: wgpu::BindGroupLayout,
+    uniform_layout: wgpu::BindGroupLayout,
+    lut_layout: wgpu::BindGroupLayout,
+    reveal_layout: wgpu::BindGroupLayout,
+    pictures: HashMap<usize, wgpu::BindGroupLayout>,
+}
+
+/// One pass compiled by a [`ShaderForge`], for [`WgpuCompositor::adopt`]:
+/// its pipeline, or `None` where the driver refused it.
+pub struct ForgedShader {
+    key: String,
+    compiled: Option<CompiledShader>,
+}
+
+impl ShaderForge {
+    /// Compiles `pass`. The catalogue validated the module at load, so a
+    /// failure here is a driver disagreement: caught in an error scope,
+    /// logged, and kept as refused - the layer draws untreated from then
+    /// on - rather than reaching wgpu's uncaptured-error handler, which
+    /// ends the process (audit 2026-09-23, #7).
+    pub fn compile(&self, pass: &ShaderPass) -> ForgedShader {
+        let refused = || ForgedShader {
+            key: pass.key.clone(),
+            compiled: None,
+        };
+        // A package drawn in one pass binds its layer as the pool made it;
+        // one drawn in several binds its passes' pictures beside it.
+        let inputs = if pass.stages.is_empty() {
+            &self.bind_layout
+        } else {
+            match self.pictures.get(&pass.stages.len()) {
+                Some(layout) => layout,
+                None => {
+                    log::error!("pass {}: no layout for its stages", pass.key);
+                    return refused();
+                }
+            }
+        };
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&pass.key),
+                source: wgpu::ShaderSource::Wgsl(pass.source.as_ref().into()),
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&pass.key),
+                bind_group_layouts: &[
+                    Some(inputs),
+                    Some(&self.uniform_layout),
+                    Some(&self.lut_layout),
+                    Some(&self.reveal_layout),
+                ],
+                immediate_size: 0,
+            });
+        let pipeline_of = |entry: &str| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&pass.key),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.work,
+                            // A pass replaces: mixing by intensity is the
+                            // shader's own last line.
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        };
+        let pipeline = pipeline_of("fs_main");
+        let stages = pass
+            .stages
+            .iter()
+            .map(|stage| pipeline_of(&stage.entry))
+            .collect();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            log::error!(
+                "pass {}: the driver refused its pipeline: {error}",
+                pass.key
+            );
+            return refused();
+        }
+        let frame = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("concat pass frame"),
+            // size(vec2), time, intensity, clip_time, padded to Frame's own
+            // 16-byte alignment (OpenGL ES's, see concat-effects' Frame):
+            // 20 bytes rounds to 32.
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("concat pass params"),
+            size: pass.params.len().max(ShaderPass::MIN_PARAMS) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("concat pass uniforms"),
+            layout: &self.uniform_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        ForgedShader {
+            key: pass.key.clone(),
+            compiled: Some(CompiledShader {
+                pipeline,
+                frame,
+                params,
+                bind_group,
+                stages,
+            }),
+        }
+    }
 }
 
 /// A 2D float texture a pass samples, at `binding` of its group.
@@ -759,21 +1143,35 @@ struct PooledTexture {
 /// the monitor has shown finds its frames on the device.
 ///
 /// Chosen by what the textures cost the machine. On a card of its own they
-/// live in the card's memory, which nothing else in the app wants: 512 MB,
-/// 64 frames at 1080p. On integrated graphics - Intel, AMD's APUs, Apple's
-/// chips - and on a virtual GPU they come out of system memory beside the
-/// frame cache, so half that; on the software adapter they are system
+/// live in the card's memory: 512 MB, 64 frames at 1080p, but never more
+/// than a fifth of what the driver gives this process of the card
+/// (`card_budget`), since the window, the effects and the video decoders
+/// live there too - a flat 512 MB was a third of a 2 GB card, which ran
+/// out (#873). On integrated graphics - Intel, AMD's APUs, Apple's chips -
+/// and on a virtual GPU they come out of system memory beside the frame
+/// cache, so half that, and again no more than a fifth of the budget: an
+/// Intel chip in a 4 GB machine is given some 600 MB, and a flat 256 MB
+/// was near half of it (#1104). On the software adapter they are system
 /// memory outright, so a quarter.
-pub fn pool_budget_for(device: wgpu::DeviceType) -> u64 {
+pub fn pool_budget_for(device: wgpu::DeviceType, card_budget: Option<u64>) -> u64 {
     const MB: u64 = 1024 * 1024;
     match device {
-        wgpu::DeviceType::DiscreteGpu => 512 * MB,
+        wgpu::DeviceType::DiscreteGpu => {
+            card_budget.map_or(512 * MB, |budget| (budget / 5).clamp(POOL_FLOOR, 512 * MB))
+        }
         wgpu::DeviceType::Cpu => 128 * MB,
         wgpu::DeviceType::IntegratedGpu
         | wgpu::DeviceType::VirtualGpu
-        | wgpu::DeviceType::Other => 256 * MB,
+        | wgpu::DeviceType::Other => {
+            card_budget.map_or(256 * MB, |budget| (budget / 5).clamp(POOL_FLOOR, 256 * MB))
+        }
     }
 }
+
+/// The least the layer pool is let shrink to, by the card's size or by the
+/// card running out (see `pressure_seen`): two 1080p frames at half float
+/// and change, enough for a composite of a few layers to draw.
+const POOL_FLOOR: u64 = 48 * 1024 * 1024;
 
 /// The LUTs and the reveal maps kept on the device, at most: a look is a
 /// megabyte at 65 a side, and each one a person tries stayed on the device
@@ -842,6 +1240,16 @@ fn work_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
     }
 }
 
+/// One rung of the adapters a compositor is opened on: a set of APIs, and
+/// whether it is the software adapter among them or the hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rung {
+    /// The APIs asked.
+    pub backends: wgpu::Backends,
+    /// The software adapter (WARP, lavapipe) rather than a GPU.
+    pub software: bool,
+}
+
 /// A compositor that draws on the GPU. See the module docs.
 pub struct WgpuCompositor {
     device: wgpu::Device,
@@ -874,6 +1282,12 @@ pub struct WgpuCompositor {
     /// Frames of an HDR plan come back for an HDR file, not rolled off for
     /// an SDR one (`Compositor::deliver_hdr`).
     deliver_hdr: bool,
+    /// A ten-bit SDR file out of the working space, into sixteen-bit
+    /// integers: as it is, then an HDR timeline rolled off.
+    deep_sdr_pipelines: [wgpu::RenderPipeline; 2],
+    /// Frames that are not for an HDR file come back sixteen bits a
+    /// channel, for a ten-bit SDR one (`Compositor::deliver_deep_sdr`).
+    deliver_deep_sdr: bool,
     /// The readback target an HDR frame is resolved into: sixteen-bit
     /// integers, eight bytes a pixel.
     deep_target: Option<Target>,
@@ -881,9 +1295,9 @@ pub struct WgpuCompositor {
     /// pool, one a size, each with its bind group.
     staging: HashMap<(u32, u32), (wgpu::Texture, wgpu::BindGroup)>,
     /// A deep frame into the working space, by signal: Rec. 2020 gamma,
-    /// HLG and PQ conformed to SDR, then HLG and PQ kept HDR (see
-    /// `DEEP_SHADER`).
-    deep_pipelines: [wgpu::RenderPipeline; 5],
+    /// HLG and PQ conformed to SDR, then HLG and PQ kept HDR, then Rec.
+    /// 709 gamma (see `DEEP_SHADER`).
+    deep_pipelines: [wgpu::RenderPipeline; 6],
     /// The layout a deep staging texture is bound with: sixteen-bit
     /// integers, read texel by texel.
     deep_layout: wgpu::BindGroupLayout,
@@ -933,8 +1347,13 @@ pub struct WgpuCompositor {
     pool: HashMap<(u32, u32), Vec<PooledTexture>>,
     /// What the pool's textures hold, in bytes; see [`pool_budget_for`].
     pool_bytes: u64,
-    /// What `pool_bytes` may reach; see [`pool_budget_for`].
+    /// What `pool_bytes` may reach; see [`pool_budget_for`]. Halved each
+    /// time a device of the process runs out of memory, down to
+    /// [`POOL_FLOOR`].
     pool_budget: u64,
+    /// [`crate::memory::pressure`] as last read: a change since says a
+    /// device has run out of memory and the pool must hold less.
+    pressure_seen: u64,
     /// How many textures the pool holds; see [`POOL_TEXTURES`].
     pool_textures: usize,
     /// Composites drawn so far; see [`PooledTexture::drawn`].
@@ -952,10 +1371,16 @@ pub struct WgpuCompositor {
     stages: Option<(u32, u32, [wgpu::Texture; 2])>,
     /// A one-pixel opaque white picture: the mask of a layer without one.
     white: std::sync::Arc<Frame>,
-    /// Set when a readback fails - a lost or reset device. The compositor
-    /// then answers every composite from the CPU reference instead: slower,
-    /// always correct, and never a panic in the middle of an export.
+    /// The mask pass's module: the shared mask arithmetic and the pass.
+    mask_stack_source: std::sync::Arc<str>,
+    /// Set once the device is given up: when it says it is gone - its lost
+    /// callback, Direct3D 12's removed reason - or after [`STRIKES`] frames
+    /// in a row failed on it. The compositor then answers every composite
+    /// black and `lost` says so, and the caller draws on the next device.
     dead: bool,
+    /// Frames in a row that failed on a device that said it was still
+    /// there; see [`WgpuCompositor::failed_frame`].
+    strikes: u32,
     /// Set by the device's lost callback, from whatever thread wgpu calls
     /// it on, and read as `dead` is: a device Direct3D removed outright
     /// (#673) was otherwise only noticed by a readback, and a picture drawn
@@ -963,12 +1388,25 @@ pub struct WgpuCompositor {
     /// on drawing on a device that was gone, black frame after black frame.
     /// Shared with siblings, which are on the same device.
     gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set, with `gone`, when a frame was waited for [`DEVICE_WAIT`] and
+    /// never finished: a device that hangs, not one that refused a frame.
+    /// Shared with siblings as `gone` is.
+    hung: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What wgpu said when it called the lost callback, shared as `gone` is.
+    lost_reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The line [`WgpuCompositor::say_why`] wrote, once this compositor
+    /// found its device gone: said once, never per frame.
+    post_mortem: Option<String>,
     /// The format everything is drawn in: [`WORK`], or [`WORK_FALLBACK`] on
     /// a device that cannot draw into it.
     work: wgpu::TextureFormat,
     /// How many errors the device has reported that no scope caught, as its
     /// handler counts them; see [`Compositor::render`].
     uncaught: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Set once the device's memory has been said at its first refusal
+    /// (see [`crate::memory::ran_out`]); shared with siblings, which are on
+    /// the same device.
+    memory_said: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Frames [`Compositor::submit`] started, oldest first, on their way
     /// back; see [`Compositor::collect`].
     in_flight: std::collections::VecDeque<Readback>,
@@ -1017,24 +1455,44 @@ impl WgpuCompositor {
     }
 
     /// [`WgpuCompositor::new`]'s order of asking: the platform's own API,
-    /// then every API wgpu was built with. `software_only` leaves the
+    /// then, except on Windows, every API wgpu was built with. `software_only` leaves the
     /// hardware adapters out.
     fn own_api_first(software_only: bool) -> Option<Self> {
-        // CONCAT_GPU=software - set by hand, or by a safe start after a
-        // launch the GPU's driver killed - keeps the compositor off the GPU
-        // too, so an export or a card does not meet that driver either.
-        // Not on Android, where a safe start means OpenGL ES rather than
-        // Vulkan (#507): a phone has no software adapter, and reading it as
+        Self::rungs_for(software_only)
+            .into_iter()
+            .find_map(Self::on_rung)
+    }
+
+    /// The adapters [`WgpuCompositor::new`] asks for, in its order: each a
+    /// set of APIs and whether it is the software adapter among them. The
+    /// preview's ladder ([`crate::Ladder`]) steps down them one by one.
+    pub fn rungs() -> Vec<Rung> {
+        Self::rungs_for(false)
+    }
+
+    /// [`WgpuCompositor::rungs`], the software adapters alone where
+    /// `software_only` says so.
+    fn rungs_for(software_only: bool) -> Vec<Rung> {
+        // CONCAT_GPU=software - set by hand, by the setting, or by a start
+        // after a launch the GPU's driver killed or a frame it never
+        // finished - keeps the compositor off the GPU too, so an export, a
+        // card or the preview does not meet that driver either. Not on
+        // Android, where a safe start means OpenGL ES rather than Vulkan
+        // (#507): a phone has no software adapter, and reading it as
         // "software alone" left the monitor and every export with nothing
         // to draw on for the rest of the build. There it asks for GL first.
-        // Nor on a Mac, which has no software adapter either: there a safe
-        // start draws the window on Skia's own rasteriser, and the
-        // compositor stays on Metal, the one device a Mac has (#600).
-        let safe = std::env::var("CONCAT_GPU")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("software"));
+        let safe = software_asked();
         let android = cfg!(target_os = "android");
         let apple = cfg!(target_vendor = "apple");
-        let software_only = software_only || (safe && !android && !apple);
+        // A Mac has no software adapter: there software is no device at
+        // all, and the CPU draws (see `crate::Ladder`). The compositor
+        // used to stay on Metal, and a Radeon that never finished a frame
+        // froze the whole machine on every start, however the person
+        // asked for software (#994).
+        if safe && apple {
+            return Vec::new();
+        }
+        let software_only = software_only || (safe && !android);
         let own = if android && safe {
             wgpu::Backends::GL
         } else if cfg!(target_vendor = "apple") {
@@ -1044,37 +1502,37 @@ impl WgpuCompositor {
         } else {
             wgpu::Backends::VULKAN
         };
-        [own, wgpu::Backends::all()]
-            .into_iter()
-            .find_map(|backends| Self::on_backends(backends, software_only))
-    }
-
-    /// A compositor on the best adapter among `backends`, hardware before
-    /// software - or software alone - or `None` when none of them opens a
-    /// device.
-    fn on_backends(backends: wgpu::Backends, software_only: bool) -> Option<Self> {
-        let mut descriptor = wgpu::InstanceDescriptor {
-            backends,
-            flags: instance_flags(),
-            memory_budget_thresholds: memory_budget(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        };
-        // FXC, never wgpu's default `Auto`: Concat ships no dxcompiler.dll,
-        // so `Auto` loads whichever one Windows finds on PATH - Obsidian's or
-        // another Electron app's - and a build that does not match wgpu, or
-        // needs instructions the CPU lacks, kills the process at the first
-        // shader (0xc000001d). FXC is in System32 and is what every machine
-        // without a stray DXC already compiles with (#418). WGPU_DX12_COMPILER
-        // still picks another, for trying DXC on a real GPU (#297).
-        descriptor.backend_options.dx12.shader_compiler =
-            wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
-        let instance = wgpu::Instance::new(descriptor);
         let choices: &[bool] = if software_only {
             &[true]
         } else {
             &[false, true]
         };
-        choices.iter().copied().find_map(|software| {
+        // Then every API wgpu was built with - but not on Windows, where
+        // that adds OpenGL alone, and OpenGL there is a driver's least-run
+        // path: an MCP preview whose DX12 adapters both failed stepped onto
+        // NVIDIA's GL driver and died in it with the whole process (#875).
+        // Below DX12's two the CPU draws instead, slower, and says so.
+        let apis: &[wgpu::Backends] = if cfg!(windows) {
+            &[own]
+        } else {
+            &[own, wgpu::Backends::all()]
+        };
+        apis.iter()
+            .copied()
+            .flat_map(|backends| {
+                choices
+                    .iter()
+                    .map(move |&software| Rung { backends, software })
+            })
+            .collect()
+    }
+
+    /// A compositor on the best adapter `rung` names, or `None` when it
+    /// opens no device there.
+    pub fn on_rung(rung: Rung) -> Option<Self> {
+        let Rung { backends, software } = rung;
+        let instance = instance_for(rung);
+        {
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1091,10 +1549,33 @@ impl WgpuCompositor {
                     }
                 };
             let info = adapter.get_info();
+            // A GPU's rung that finds only Windows' software renderer - a
+            // machine with no driver Concat can use - leaves it to the
+            // software rung, which compiles its shaders the way that
+            // renderer survives (see `rung_flags`).
+            if cfg!(windows) && !software && info.device_type == wgpu::DeviceType::Cpu {
+                log::info!(
+                    "compositor: {} is a software renderer; the software rung opens it",
+                    info.name
+                );
+                return None;
+            }
+            // One that never finished a frame in this run is not opened
+            // again by anything in it - the cards, an export - however each
+            // asks: it hangs the same way, the machine with it (#994).
+            if hung_in_this_run(&info) {
+                log::warn!(
+                    "compositor: {} ({:?}) did not finish a frame earlier in this run; not opened again",
+                    info.name,
+                    info.backend
+                );
+                return None;
+            }
             let (device, queue) =
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("concat compositor"),
                     required_limits: limits_for(&adapter.limits()),
+                    memory_hints: crate::memory::hints(),
                     ..Default::default()
                 })) {
                     Ok(opened) => opened,
@@ -1107,9 +1588,40 @@ impl WgpuCompositor {
                             info.device_type,
                             info.backend
                         );
+                        // Refused for memory - the device's own first
+                        // buffers, as on #746's card - the figures are
+                        // said, since they are all a report of it has.
+                        if crate::memory::says_out_of_memory(&error.to_string()) {
+                            crate::memory::ran_out(
+                                &std::sync::atomic::AtomicBool::new(false),
+                                "the compositor's device",
+                                || crate::memory::Memory::of_adapter(&adapter),
+                            );
+                        }
                         return None;
                     }
                 };
+            // What the card's memory is as the device opens, a line a heap:
+            // what a later report of "out of memory" needs to tell a full
+            // card from a gate that refused with room to spare (#802).
+            crate::memory::Memory::of_adapter(&adapter)
+                .say(log::Level::Info, "as the compositor's device opened");
+            // Direct3D 12 hands back the device it already has for an
+            // adapter, and one it removed is still that device while
+            // anything in the process holds it: such a device dies at its
+            // first frame. Asked here, it is never drawn on (#824).
+            if let Some(reason) = removed(&device) {
+                log::error!(
+                    "compositor: {} ({:?}, {:?}) handed back a device Direct3D 12 had already \
+                     removed ({reason}): something in this process still holds the dead one, \
+                     and no new device opens on that adapter until it lets go; this one is not \
+                     drawn on",
+                    info.name,
+                    info.device_type,
+                    info.backend
+                );
+                return None;
+            }
             let work = work_format(&adapter);
             if work != WORK {
                 log::warn!(
@@ -1119,15 +1631,36 @@ impl WgpuCompositor {
                 );
             }
             // The reason, when it dies, in the log: see the window's device.
+            // What wgpu says is kept for `say_why`, which adds what the
+            // device's own API says and what was being drawn.
             let name = info.name;
             let lost = name.clone();
             let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let marked = std::sync::Arc::clone(&gone);
+            let lost_reason = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let kept = std::sync::Arc::clone(&lost_reason);
+            // The device's first refusal for memory says the figures behind
+            // it (see `memory::ran_out`), from whichever of the handlers
+            // below or a frame's own scopes sees it first. The adapter the
+            // handlers read them through goes with the device, which holds
+            // it anyway, so nothing is kept alive past it.
+            let memory_said = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let said = std::sync::Arc::clone(&memory_said);
+            let on = adapter.clone();
             device.set_device_lost_callback(move |reason, message| {
                 marked.store(true, std::sync::atomic::Ordering::Relaxed);
                 log::error!(
-                    "the compositor's GPU device on {lost} was lost ({reason:?}): {message}"
+                    "gpu: the compositor's device on {lost} was lost · {reason:?}: {message}"
                 );
+                if let Ok(mut kept) = kept.lock() {
+                    *kept = Some(format!("{reason:?}: {message}"));
+                }
+                // The device-loss gate's own way of ending a device.
+                if crate::memory::says_out_of_memory(&message) {
+                    crate::memory::ran_out(&said, "the compositor's device", || {
+                        crate::memory::Memory::of_adapter(&on)
+                    });
+                }
             });
             // An error no scope caught - a texture past the device's limit,
             // a buffer the driver refused - is wgpu's to handle, and its
@@ -1139,15 +1672,23 @@ impl WgpuCompositor {
             // frame (see `Compositor::render`).
             let uncaught = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let counted = std::sync::Arc::clone(&uncaught);
+            let said = std::sync::Arc::clone(&memory_said);
             device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 log::error!("the compositor's GPU device on {name} reported an error: {error}");
+                if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+                    crate::memory::ran_out(&said, "the compositor's device", || {
+                        crate::memory::Memory::of_adapter(&adapter)
+                    });
+                }
             }));
             let mut compositor = Self::drawing_in(device, queue, work);
             compositor.uncaught = uncaught;
             compositor.gone = gone;
+            compositor.lost_reason = lost_reason;
+            compositor.memory_said = memory_said;
             Some(compositor)
-        })
+        }
     }
 
     /// The adapter this compositor's device was opened on - its name, its
@@ -1171,11 +1712,140 @@ impl WgpuCompositor {
         self.dead || self.gone.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// A frame failed on this device: whether that costs the device is
+    /// asked of the device. Only the device can say it is gone - its lost
+    /// callback (`gone`), or Direct3D 12's removed reason - and a timeout,
+    /// a map nobody answered, a refused call or memory run short is a
+    /// frame that failed, drawn again on the same device. Guessing a loss
+    /// from those gave up a working RTX 3060 mid-export for Windows'
+    /// software renderer, five times slower, though Direct3D 12 said both
+    /// times the device was not removed (#868). A device that fails
+    /// [`STRIKES`] frames in a row is given up all the same: alive or
+    /// not, it is not drawing. One that never finished a frame at all -
+    /// [`DEVICE_WAIT`] gone by - is given up at the first: it has hung,
+    /// and each frame drawn again on it was another thirty seconds of a
+    /// frozen machine (#994).
+    fn failed_frame(&mut self) {
+        self.strikes += 1;
+        let removed = removed_code(&self.device).flatten();
+        // Windows' own word for a frame the device never finished: it
+        // reset the card mid-frame, which stalls the whole screen, and a
+        // card that does it once does it again on the next start.
+        if removed == Some(DEVICE_HUNG) {
+            self.hung_up(true);
+        }
+        let gone = self.gone.load(std::sync::atomic::Ordering::Relaxed) || removed.is_some();
+        if gone || self.strikes >= STRIKES {
+            self.dead = true;
+            return;
+        }
+        log::warn!(
+            "gpu: a frame failed on {}, which says it is still there; drawing it again on \
+             the same device ({} of {STRIKES})",
+            self.device.adapter_info().name,
+            self.strikes
+        );
+    }
+
+    /// A frame came back whole: the device's strikes start again.
+    fn drew_frame(&mut self) {
+        self.strikes = 0;
+    }
+
+    /// The oldest frame in flight failed. On a device that is given up it
+    /// comes back black, and `lost` says so; on one that is not, nothing
+    /// comes back and every frame still in flight is let go, so the caller
+    /// draws them all again, in order, on this device.
+    fn failed_in_flight(&mut self, black: crate::Drawn) -> Option<crate::Drawn> {
+        self.failed_frame();
+        if self.dead() {
+            return Some(black);
+        }
+        self.in_flight.clear();
+        None
+    }
+
+    /// Says once, in the log, that this compositor has given up its device
+    /// and why: the adapter and its driver, what the device's own API says
+    /// happened where it can say (Direct3D 12's removed reason), what wgpu
+    /// said, and `drawing`, the frame in hand. "Unknown" was all a lost
+    /// device ever said (#709); every report now names its own cause.
+    fn say_why(&mut self, drawing: impl FnOnce() -> String) {
+        if self.post_mortem.is_some() {
+            return;
+        }
+        let info = self.device.adapter_info();
+        let driver = [info.driver.trim(), info.driver_info.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let driver = if driver.is_empty() {
+            "driver unknown".to_owned()
+        } else {
+            format!("driver {driver}")
+        };
+        // A software adapter's device that Direct3D 12 removed is gone for
+        // every compositor on it, not only this one: said where they all
+        // look (`gone`), so the previews let go of it at once rather than
+        // hand the export a sibling of the dead device, and none of them
+        // holds it while the next is asked for (#824).
+        if self.on_software_adapter() && removed(&self.device).is_some() {
+            self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let api = removal_of(&self.device)
+            .unwrap_or_else(|| format!("{:?} gives no reason of its own", info.backend));
+        let wgpu = self
+            .lost_reason
+            .lock()
+            .ok()
+            .and_then(|reason| reason.clone())
+            .unwrap_or_else(|| "a frame failed on it".to_owned());
+        let line = format!(
+            "{} ({:?}, {:?}) · {driver} · {api} · wgpu: {wgpu} · it was drawing {}",
+            info.name,
+            info.device_type,
+            info.backend,
+            drawing()
+        );
+        log::error!("gpu: the compositor gave up its device: {line}");
+        self.post_mortem = Some(line);
+    }
+
+    /// The line [`WgpuCompositor::say_why`] wrote, once this compositor has
+    /// given up its device; `None` while it draws.
+    pub fn post_mortem(&self) -> Option<&str> {
+        self.post_mortem.as_deref()
+    }
+
+    /// Loses this compositor's device as a driver would, for the tests that
+    /// hold recovery to account without a real loss: wgpu destroys the
+    /// device, and it is marked lost as its lost callback marks it.
+    #[doc(hidden)]
+    pub fn lose_device(&self) {
+        self.device.destroy();
+        if let Ok(mut reason) = self.lost_reason.lock() {
+            *reason = Some("destroyed by a test".to_owned());
+        }
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Has this compositor treat its device as lost once `gone` is set: for
     /// a device someone else opened, whose lost callback is theirs - the
     /// window's, which sets it.
     pub fn watching(mut self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.gone = gone;
+        self
+    }
+
+    /// This compositor on a device whose uncaptured-error handler, the
+    /// caller's, adds one to `uncaught` for every error no scope caught:
+    /// a composite drawn under one is then known to be wrong (see
+    /// [`Compositor::render`]), as on a device this opened itself, whose
+    /// handler counts into it. A device the window opened handed its
+    /// compositor a count nothing ever added to.
+    pub fn counting(mut self, uncaught: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.uncaught = uncaught;
         self
     }
 
@@ -1187,7 +1857,18 @@ impl WgpuCompositor {
         let mut sibling = Self::drawing_in(self.device.clone(), self.queue.clone(), self.work);
         sibling.uncaught = std::sync::Arc::clone(&self.uncaught);
         sibling.gone = std::sync::Arc::clone(&self.gone);
+        sibling.hung = std::sync::Arc::clone(&self.hung);
+        sibling.lost_reason = std::sync::Arc::clone(&self.lost_reason);
+        sibling.memory_said = std::sync::Arc::clone(&self.memory_said);
         sibling
+    }
+
+    /// Says this device's memory the first time it runs out; see
+    /// [`crate::memory::ran_out`].
+    fn ran_out_of_memory(&self) {
+        crate::memory::ran_out(&self.memory_said, "the compositor's device", || {
+            crate::memory::Memory::of_device(&self.device)
+        });
     }
 
     /// The widest or tallest frame this compositor can draw: the document's
@@ -1208,7 +1889,10 @@ impl WgpuCompositor {
     /// [`WORK_FALLBACK`] where the device cannot draw into that.
     fn drawing_in(device: wgpu::Device, queue: wgpu::Queue, work: wgpu::TextureFormat) -> Self {
         // Read before the device moves into the compositor below.
-        let budget = pool_budget_for(device.adapter_info().device_type);
+        let card = crate::memory::Memory::of_device(&device)
+            .card()
+            .and_then(|heap| heap.budget);
+        let budget = pool_budget_for(device.adapter_info().device_type, card);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("concat compositor"),
             source: wgpu::ShaderSource::Wgsl(format!("{MASK_WGSL}{SHADER}").into()),
@@ -1493,6 +2177,8 @@ impl WgpuCompositor {
             .map(|entry| copy_into(wgpu::TextureFormat::Rgba8Unorm, entry));
         let hdr_pipelines = ["fs_resolve_hlg", "fs_resolve_pq"]
             .map(|entry| copy_into(wgpu::TextureFormat::Rgba16Uint, entry));
+        let deep_sdr_pipelines = ["fs_resolve_deep_sdr", "fs_resolve_deep_sdr_tone_mapped"]
+            .map(|entry| copy_into(wgpu::TextureFormat::Rgba16Uint, entry));
 
         let deep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("concat deep"),
@@ -1522,6 +2208,7 @@ impl WgpuCompositor {
             "fs_upload_pq",
             "fs_upload_hlg_hdr",
             "fs_upload_pq_hdr",
+            "fs_upload_sdr_deep",
         ]
         .map(|entry| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1599,6 +2286,8 @@ impl WgpuCompositor {
             output: concat_core::frame::Signal::Sdr,
             hdr_pipelines,
             deliver_hdr: false,
+            deep_sdr_pipelines,
+            deliver_deep_sdr: false,
             deep_target: None,
             staging: HashMap::new(),
             deep_pipelines,
@@ -1624,6 +2313,7 @@ impl WgpuCompositor {
             pool: HashMap::new(),
             pool_bytes: 0,
             pool_budget: budget,
+            pressure_seen: crate::memory::pressure(),
             pool_textures: 0,
             composites: 0,
             uploads: 0,
@@ -1639,10 +2329,16 @@ impl WgpuCompositor {
                 white.fill([255, 255, 255, 255]);
                 std::sync::Arc::new(white)
             },
+            mask_stack_source: format!("{MASK_WGSL}{MASK_STACK_WGSL}").into(),
             dead: false,
+            strikes: 0,
             gone: std::sync::Arc::default(),
+            hung: std::sync::Arc::default(),
+            lost_reason: std::sync::Arc::default(),
+            post_mortem: None,
             work,
             uncaught: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            memory_said: std::sync::Arc::default(),
             in_flight: std::collections::VecDeque::new(),
             spare: Vec::new(),
             planar: None,
@@ -1668,12 +2364,146 @@ impl WgpuCompositor {
     /// Waits for everything submitted so far, for at most [`DEVICE_WAIT`]:
     /// every wait the compositor makes, so none of them can hang an export.
     fn wait(&self) -> Result<(), wgpu::PollError> {
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(DEVICE_WAIT),
-            })
-            .map(drop)
+        self.wait_for(None, DEVICE_WAIT, true)
+    }
+
+    /// Waits for `submission` - everything so far when `None` - for at
+    /// most `limit`, in looks of [`WAIT_SLICE`] so the device's lock is
+    /// never held long (see there). A frame's wait (`frame`) tells the
+    /// [`HangWatch`] when it goes past [`OVERDUE`], and when it runs to
+    /// `limit` the device is taken for hung: every compositor on it gives
+    /// it up, and the watch is told. A trial's is not: a shader that runs
+    /// too long is the package's fault, and its trial says so itself.
+    fn wait_for(
+        &self,
+        submission: Option<wgpu::SubmissionIndex>,
+        limit: std::time::Duration,
+        frame: bool,
+    ) -> Result<(), wgpu::PollError> {
+        // Counted a look at a time, each at most a second: a laptop shut
+        // mid-wait, on a clock that runs on through sleep, would otherwise
+        // wake to a wait of hours and a device taken for hung.
+        const LOOK_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut waited = std::time::Duration::ZERO;
+        let adapter = std::cell::OnceCell::new();
+        let name = || {
+            adapter
+                .get_or_init(|| self.device.adapter_info().name)
+                .as_str()
+        };
+        let mut overdue = None;
+        loop {
+            let look = std::time::Instant::now();
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: submission.clone(),
+                timeout: Some(WAIT_SLICE.min(limit)),
+            }) {
+                Ok(_) => return Ok(()),
+                Err(wgpu::PollError::Timeout) => {}
+                Err(error) => return Err(error),
+            }
+            // A backend that cannot wait - OpenGL's, when its fence will
+            // not be waited on - answers at once: not spun on.
+            let took = look.elapsed();
+            if took < WAIT_SLICE / 4 {
+                std::thread::sleep(WAIT_SLICE / 4);
+            }
+            waited += look.elapsed().min(LOOK_MOST);
+            if frame
+                && overdue.is_none()
+                && waited >= OVERDUE
+                && !self.on_software_adapter()
+                && let Some(watch) = HANG_WATCH.get()
+            {
+                watch.overdue(name(), true);
+                overdue = Some(Overdue(name()));
+            }
+            if waited >= limit {
+                if frame {
+                    if let Ok(mut reason) = self.lost_reason.lock() {
+                        reason.get_or_insert_with(|| {
+                            format!(
+                                "it did not finish a frame within {}",
+                                concat_log::span(DEVICE_WAIT)
+                            )
+                        });
+                    }
+                    self.hung_up(false);
+                }
+                drop(overdue);
+                return Err(wgpu::PollError::Timeout);
+            }
+        }
+    }
+
+    /// A frame on this device never finished - waited for [`DEVICE_WAIT`],
+    /// or the system reset the card under it: the device is taken for hung
+    /// by every compositor on it, its adapter is opened by nothing else in
+    /// this run, and the [`HangWatch`] told, once.
+    fn hung_up(&self, reset: bool) {
+        if !self.mark_hung() {
+            return;
+        }
+        let info = self.device.adapter_info();
+        if let Ok(mut hung) = HUNG.lock() {
+            hung.push((info.name.clone(), info.backend));
+        }
+        // A software adapter that runs past the wait is slow, not a card
+        // that freezes the machine: nothing for the next start to keep off.
+        if let Some(watch) = HANG_WATCH.get()
+            && info.device_type != wgpu::DeviceType::Cpu
+        {
+            watch.hung(&info.name, reset);
+        }
+    }
+
+    /// Marks the device hung for every compositor on it; whether this was
+    /// the first to. On its own, the tests' way to hang a device without
+    /// keeping the rest of their process off its adapter.
+    pub(crate) fn mark_hung(&self) -> bool {
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        !self.hung.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a frame on this device never finished: the device hangs,
+    /// and opening another on its adapter would hang the same way.
+    pub fn hung(&self) -> bool {
+        self.hung.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A buffer map's answer, waited for; None when none will come.
+    ///
+    /// The answer is handed over by whichever thread's poll of the device
+    /// serves it, and that need not be this one's: a second compositor on
+    /// the device - an export beside the monitor, the effect cards - can
+    /// take the answer up in its own poll and hand it over a moment after
+    /// this thread's poll has come back with nothing left to do. Looking
+    /// once and finding nothing there was read as a dead device, and the
+    /// monitor drew on the processor, without effects, until Concat was
+    /// started again. So the answer is waited for, the device polled
+    /// between looks in case it is this thread that has to serve it, for
+    /// as long as any wait on the device is given.
+    fn answered(
+        &self,
+        mapped: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Option<Result<(), wgpu::BufferAsyncError>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let began = std::time::Instant::now();
+        loop {
+            match mapped.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(answer) => return Some(answer),
+                // The map was let go unanswered: its device is gone.
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.gone.load(std::sync::atomic::Ordering::Relaxed)
+                        || began.elapsed() >= DEVICE_WAIT
+                    {
+                        return None;
+                    }
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                }
+            }
+        }
     }
 
     /// What a pooled texture costs a pixel, in the working format.
@@ -1755,11 +2585,16 @@ impl WgpuCompositor {
                 ground = Some(below);
                 continue;
             }
-            // A treatment has no single clip of its own - it runs over
-            // whatever stack sits beneath it - so `clip_time` falls back
-            // to the timeline's own clock, exactly what a package read
-            // before this existed.
-            let treated = self.run_passes(width, height, below, &treatment.effects, seconds, 0.0);
+            // A treatment runs over whatever stack sits beneath it, but it
+            // is a clip of its own: `clip_time` counts from its start.
+            let treated = self.run_passes(
+                width,
+                height,
+                below,
+                &treatment.effects,
+                seconds,
+                treatment.start as f32,
+            );
             ground = Some(if strength >= 1.0 {
                 treated
             } else {
@@ -1846,7 +2681,10 @@ impl WgpuCompositor {
                 (layer.flip_h, layer.flip_v),
             )
         };
-        let mask = self.mask_of(layer.mask.as_deref());
+        let mask = match layer.stack_uniform(&geometry) {
+            Some(stack) => self.mask_pass(layer.mask.as_deref(), &stack, &geometry),
+            None => self.mask_of(layer.mask.as_deref()),
+        };
         let ground = matches!(layer.blend, Blend::Lighten | Blend::Darken)
             .then(|| self.claim(plan.width, plan.height));
         draws.push(Draw {
@@ -1866,6 +2704,91 @@ impl WgpuCompositor {
             plan.width,
             plan.height,
         ));
+    }
+
+    /// The layer's masks drawn into a matte by one pass - at the size the
+    /// picture is shown, no larger than it is fitted, so an edge is sharp
+    /// on the output and no pixel is shaded twice - multiplied with the
+    /// cutout's matte when it has one. A driver that refuses the pass
+    /// leaves the matte alone, and the masks are not drawn.
+    fn mask_pass(
+        &mut self,
+        matte: Option<&Frame>,
+        stack: &StackUniform,
+        geometry: &Geometry,
+    ) -> (u32, u32, usize) {
+        let pass = ShaderPass {
+            package: "concat.mask-stack".to_owned(),
+            key: MASK_STACK_KEY.to_owned(),
+            source: self.mask_stack_source.clone(),
+            params: MaskStack::params_bytes(stack),
+            values: Default::default(),
+            intensity: 1.0,
+            lut: None,
+            reveal_map: None,
+            stages: Vec::new(),
+        };
+        self.shader(&pass);
+        if !self.shaders.contains_key(MASK_STACK_KEY) {
+            return self.mask_of(matte);
+        }
+        let (fitted_w, fitted_h) = geometry.fitted;
+        let (scale_x, scale_y) = geometry.scale;
+        let side = |fitted: u32, scale: f32| {
+            ((fitted as f32 * scale).round() as u32).clamp(1, fitted.max(1))
+        };
+        let (width, height) = (side(fitted_w, scale_x), side(fitted_h, scale_y));
+        let (source_size, source) = match matte {
+            Some(matte) => ((matte.width(), matte.height()), self.upload(matte)),
+            None => {
+                let white = std::sync::Arc::clone(&self.white);
+                ((1, 1), self.upload(&white))
+            }
+        };
+        let target = self.claim(width, height);
+        let lut_id = self.lut_group(None);
+        let reveal_id = self.reveal_group(None);
+        let shader = &self.shaders[MASK_STACK_KEY];
+        let frame_block: [f32; 8] = [width as f32, height as f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let frame_bytes: Vec<u8> = frame_block.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.queue.write_buffer(&shader.frame, 0, &frame_bytes);
+        let mut params = pass.params;
+        params.resize(shader.params.size() as usize, 0);
+        self.queue.write_buffer(&shader.params, 0, &params);
+        let view = self.pool[&(width, height)][target]
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("concat mask pass"),
+            });
+        {
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("concat mask pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render.set_pipeline(&shader.pipeline);
+            render.set_bind_group(0, &self.pool[&source_size][source].bind_group, &[]);
+            render.set_bind_group(1, &shader.bind_group, &[]);
+            render.set_bind_group(2, &self.luts[&lut_id], &[]);
+            render.set_bind_group(3, &self.reveals[&reveal_id], &[]);
+            render.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+        (width, height, target)
     }
 
     /// The mask a draw binds: the layer's, uploaded, or the one white
@@ -2015,6 +2938,7 @@ impl WgpuCompositor {
     /// CPU compositor.
     pub fn render_texture(&mut self, plan: &FramePlan) -> Option<wgpu::Texture> {
         if self.dead() {
+            self.say_why(|| plan.summary());
             return None;
         }
         let (draws, vertices) = self.prepare(plan);
@@ -2075,10 +2999,7 @@ impl WgpuCompositor {
         let mut encoder = self.encode(&canvas_view, &canvas_texture, &draws, wgpu::Color::BLACK);
         self.resolve(&mut encoder, (side, side), canvas, &view);
         self.queue.submit([encoder.finish()]);
-        let waited = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(timeout),
-        });
+        let waited = self.wait_for(None, timeout, false);
         let refused = pollster::block_on(scope.pop());
         self.retire();
         if let Some(error) = refused {
@@ -2251,7 +3172,7 @@ impl WgpuCompositor {
             self.dead = true;
             return None;
         }
-        if !matches!(mapped_rx.try_recv(), Ok(Ok(()))) {
+        if !matches!(self.answered(&mapped_rx), Some(Ok(()))) {
             return None;
         }
         let data = slice.get_mapped_range().ok()?;
@@ -2432,6 +3353,25 @@ impl WgpuCompositor {
             REVEAL_CACHE,
             self.composites,
         );
+        // A device of this process ran out of memory since the last
+        // composite: the card is fuller than the budget allowed for -
+        // other programs took theirs, or the decoders and the window hold
+        // more than was thought - so the pool holds half as much from now
+        // on, and lets the rest go below. Every draw refused for memory
+        // until then was a frame lost, and in #873 the device next.
+        let pressure = crate::memory::pressure();
+        if pressure != self.pressure_seen {
+            self.pressure_seen = pressure;
+            let halved = (self.pool_budget / 2).max(POOL_FLOOR);
+            if halved < self.pool_budget {
+                log::warn!(
+                    "compositor: the card ran out of memory; its layer textures held to {} from {}",
+                    concat_log::bytes(halved),
+                    concat_log::bytes(self.pool_budget)
+                );
+                self.pool_budget = halved;
+            }
+        }
         // Back under budget, least recently drawn first, never a texture
         // this composite claimed: a pool grows past the budget only when
         // one composite needs that much.
@@ -2485,10 +3425,28 @@ impl WgpuCompositor {
         self.deliver_hdr && self.output != concat_core::frame::Signal::Sdr
     }
 
+    /// Whether the frame being drawn comes back sixteen bits a channel: for
+    /// an HDR file, or for a ten-bit SDR one.
+    fn delivering_deep(&self) -> bool {
+        self.delivering_hdr() || self.deliver_deep_sdr
+    }
+
+    /// The signal a frame read back is in: the plan's output for an HDR
+    /// file, and SDR otherwise - an HDR timeline rolled off for an SDR file
+    /// is SDR by then.
+    fn delivered_signal(&self) -> concat_core::frame::Signal {
+        if self.delivering_hdr() {
+            self.output
+        } else {
+            concat_core::frame::Signal::Sdr
+        }
+    }
+
     /// The reusable readback target for this output size: eight bits a
-    /// channel for an SDR frame, sixteen-bit integers for an HDR file's.
+    /// channel for an SDR frame, sixteen-bit integers for an HDR file's or
+    /// a ten-bit SDR one's.
     fn target(&mut self, width: u32, height: u32) -> &Target {
-        let deep = self.delivering_hdr();
+        let deep = self.delivering_deep();
         let slot = if deep {
             &mut self.deep_target
         } else {
@@ -2537,7 +3495,7 @@ impl WgpuCompositor {
 
     /// The readback target `target` last ensured for the frame in hand.
     fn current_target(&self) -> &Target {
-        if self.delivering_hdr() {
+        if self.delivering_deep() {
             self.deep_target.as_ref()
         } else {
             self.target.as_ref()
@@ -2615,7 +3573,8 @@ impl WgpuCompositor {
                 (Signal::Pq, false) => 2,
                 (Signal::Hlg, true) => 3,
                 (Signal::Pq, true) => 4,
-                (Signal::Sdr | Signal::SdrWide, _) => 0,
+                (Signal::SdrWide, _) => 0,
+                (Signal::Sdr, _) => 5,
             }]
         } else {
             &self.upload_pipeline
@@ -2648,6 +3607,8 @@ impl WgpuCompositor {
     ) {
         let pipeline = if self.delivering_hdr() {
             &self.hdr_pipelines[usize::from(self.output == concat_core::frame::Signal::Pq)]
+        } else if self.deliver_deep_sdr {
+            &self.deep_sdr_pipelines[usize::from(self.output != concat_core::frame::Signal::Sdr)]
         } else {
             let sdr = self.output == concat_core::frame::Signal::Sdr;
             match (self.see_through, sdr) {
@@ -2858,115 +3819,56 @@ impl WgpuCompositor {
         if self.shaders.contains_key(&pass.key) || self.refused.contains(&pass.key) {
             return;
         }
-        // A package drawn in one pass binds its layer as the pool made it;
-        // one drawn in several binds its passes' pictures beside it.
-        let inputs = if pass.stages.is_empty() {
-            self.bind_layout.clone()
-        } else {
-            self.pictures_layout(pass.stages.len())
-        };
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&pass.key),
-                source: wgpu::ShaderSource::Wgsl(pass.source.as_ref().into()),
-            });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&pass.key),
-                bind_group_layouts: &[
-                    Some(&inputs),
-                    Some(&self.uniform_layout),
-                    Some(&self.lut_layout),
-                    Some(&self.reveal_layout),
-                ],
-                immediate_size: 0,
-            });
-        let pipeline_of = |entry: &str| {
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&pass.key),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: self.work,
-                            // A pass replaces: mixing by intensity is the
-                            // shader's own last line.
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        };
-        let pipeline = pipeline_of("fs_main");
-        let stages = pass
-            .stages
+        let forge = self.forge(std::slice::from_ref(pass));
+        self.adopt(forge.compile(pass));
+    }
+
+    /// What compiling `passes` takes, apart from this compositor: its
+    /// device and the layouts their pipelines are built against, so they
+    /// can be compiled on another thread while this one draws, and handed
+    /// back with [`WgpuCompositor::adopt`]. A package compiles in 86 ms
+    /// on an M5 on average, and Chroma Key in 580: compiled at its first
+    /// drawing, every effect's first frame - a look previewed from the
+    /// Library under the pointer - waited that long.
+    pub fn forge(&mut self, passes: &[ShaderPass]) -> ShaderForge {
+        let pictures = passes
             .iter()
-            .map(|stage| pipeline_of(&stage.entry))
+            .map(|pass| pass.stages.len())
+            .filter(|count| *count > 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|count| (count, self.pictures_layout(count)))
             .collect();
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            log::error!(
-                "pass {}: the driver refused its pipeline: {error}",
-                pass.key
-            );
-            self.refused.insert(pass.key.clone());
+        ShaderForge {
+            device: self.device.clone(),
+            work: self.work,
+            bind_layout: self.bind_layout.clone(),
+            uniform_layout: self.uniform_layout.clone(),
+            lut_layout: self.lut_layout.clone(),
+            reveal_layout: self.reveal_layout.clone(),
+            pictures,
+        }
+    }
+
+    /// Keeps a pass [`ShaderForge::compile`] compiled, or that the driver
+    /// refused it, unless this compositor has its own already.
+    pub fn adopt(&mut self, forged: ForgedShader) {
+        if self.shaders.contains_key(&forged.key) || self.refused.contains(&forged.key) {
             return;
         }
-        let frame = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("concat pass frame"),
-            // size(vec2), time, intensity, clip_time, padded to Frame's own
-            // 16-byte alignment (OpenGL ES's, see concat-effects' Frame):
-            // 20 bytes rounds to 32.
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("concat pass params"),
-            size: pass.params.len().max(ShaderPass::MIN_PARAMS) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concat pass uniforms"),
-            layout: &self.uniform_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        });
-        self.shaders.insert(
-            pass.key.clone(),
-            CompiledShader {
-                pipeline,
-                frame,
-                params,
-                bind_group,
-                stages,
-            },
-        );
+        match forged.compiled {
+            Some(compiled) => {
+                self.shaders.insert(forged.key, compiled);
+            }
+            None => {
+                self.refused.insert(forged.key);
+            }
+        }
+    }
+
+    /// Whether this compositor holds `key`'s pipeline already.
+    pub fn has_shader(&self, key: &str) -> bool {
+        self.shaders.contains_key(key) || self.refused.contains(key)
     }
 
     /// Group 0 of a package whose passes draw `pictures` pictures: the
@@ -3696,7 +4598,7 @@ impl WgpuCompositor {
     /// map's own result is what decides, not the poll's: a poll can return
     /// without the map having been served.
     fn read_back(&mut self) -> Option<Frame> {
-        let deep = self.delivering_hdr();
+        let deep = self.delivering_deep();
         let target = if deep {
             self.deep_target.as_ref()?
         } else {
@@ -3718,13 +4620,13 @@ impl WgpuCompositor {
             );
             return None;
         }
-        match mapped_rx.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        match self.answered(&mapped_rx) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
                 log::error!("GPU readback: the frame's buffer would not map: {error}");
                 return None;
             }
-            Err(_) => {
+            None => {
                 log::error!("GPU readback: the device finished without answering the map");
                 return None;
             }
@@ -3736,7 +4638,7 @@ impl WgpuCompositor {
             padded_row,
             deep,
             self.see_through,
-            self.output,
+            self.delivered_signal(),
         );
         let drawn = shape.drawn_from(&target.staging);
         target.staging.unmap();
@@ -3752,6 +4654,7 @@ impl WgpuCompositor {
     /// this one is still on its way back.
     fn submit_plan(&mut self, plan: &FramePlan) -> bool {
         if self.dead() {
+            self.say_why(|| plan.summary());
             return false;
         }
         // The same scopes as `render`'s, over the same calls: what the
@@ -3763,7 +4666,7 @@ impl WgpuCompositor {
         self.write_vertices(&vertices);
         let (width, height) = (plan.width, plan.height);
         self.target(width, height);
-        let deep = self.delivering_hdr();
+        let deep = self.delivering_deep();
         // The encoder's YUV where it was asked for and the frame can be:
         // eight bits, opaque, even on both sides.
         let yuv = self.planar.filter(|_| {
@@ -3779,7 +4682,7 @@ impl WgpuCompositor {
                     padded_row,
                     deep,
                     self.see_through,
-                    self.output,
+                    self.delivered_signal(),
                 )
             }
         };
@@ -3811,6 +4714,9 @@ impl WgpuCompositor {
             });
         let refused = pollster::block_on(validation.pop());
         let exhausted = pollster::block_on(memory.pop());
+        if exhausted.is_some() {
+            self.ran_out_of_memory();
+        }
         let mut failed = false;
         for error in [exhausted, refused].into_iter().flatten() {
             log::error!(
@@ -3848,32 +4754,28 @@ impl WgpuCompositor {
             failed,
         } = readback;
         let black = || crate::Drawn::Rgba(Frame::black(shape.width, shape.height));
-        if self.dead() || failed {
-            self.dead = true;
+        if self.dead() {
             return Some(black());
         }
-        let waited = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(DEVICE_WAIT),
-        });
+        if failed {
+            return self.failed_in_flight(black());
+        }
+        let waited = self.wait_for(Some(submission), DEVICE_WAIT, true);
         if let Err(error) = waited {
             log::error!(
                 "GPU readback: the device did not finish the frame within {DEVICE_WAIT:?}: {error}"
             );
-            self.dead = true;
-            return Some(black());
+            return self.failed_in_flight(black());
         }
-        match mapped.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        match self.answered(&mapped) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
                 log::error!("GPU readback: the frame's buffer would not map: {error}");
-                self.dead = true;
-                return Some(black());
+                return self.failed_in_flight(black());
             }
-            Err(_) => {
+            None => {
                 log::error!("GPU readback: the device finished without answering the map");
-                self.dead = true;
-                return Some(black());
+                return self.failed_in_flight(black());
             }
         }
         let frame = shape.drawn_from(&staging);
@@ -3884,11 +4786,11 @@ impl WgpuCompositor {
             self.spare.push(staging);
         }
         match frame {
-            Some(frame) => Some(frame),
-            None => {
-                self.dead = true;
-                Some(black())
+            Some(frame) => {
+                self.drew_frame();
+                Some(frame)
             }
+            None => self.failed_in_flight(black()),
         }
     }
 }
@@ -3896,6 +4798,10 @@ impl WgpuCompositor {
 /// How many frames [`Compositor::submit`] keeps on their way back at most,
 /// and how many spare staging buffers are kept for them.
 const READBACKS: usize = 3;
+
+/// Frames in a row that may fail on a device that says it is still there
+/// before it is given up anyway; see [`WgpuCompositor::failed_frame`].
+const STRIKES: u32 = 3;
 
 /// One plane of a read-back frame: where its rows start in the staging
 /// buffer, how far apart they are there, and how much of each is picture.
@@ -4080,52 +4986,87 @@ fn clear_of([r, g, b, a]: [u8; 4]) -> wgpu::Color {
     }
 }
 
+/// What the device's own API says became of `device`, where it can say:
+/// Direct3D 12's removed reason. `None` from every other API: Vulkan says
+/// only that the device is lost, Metal and OpenGL say less.
+fn removal_of(device: &wgpu::Device) -> Option<String> {
+    Some(match removed_code(device)? {
+        None => "Direct3D 12 says the device was not removed".to_owned(),
+        Some(code) => removal_words(code),
+    })
+}
+
+/// Whether Direct3D 12 has removed `device` - asked of one just opened,
+/// whether it was dead already - and what it says of it if so; `None` for a live device, and on every
+/// other API. Direct3D 12 keeps one device an adapter in a process and
+/// hands that one back however many are asked for, so while anything
+/// still holds a removed device a "new" one is that dead one again, and
+/// dies at its first frame (#824). One question to the device, so cheap
+/// enough to ask after every open.
+pub fn removed(device: &wgpu::Device) -> Option<String> {
+    removed_code(device)?.map(removal_words)
+}
+
+/// Direct3D 12's removed reason for `device`: `Some(None)` while it is
+/// not removed, `Some(Some(code))` once it is, `None` on another API.
+fn removed_code(device: &wgpu::Device) -> Option<Option<u32>> {
+    #[cfg(windows)]
+    {
+        // SAFETY: the raw device is only asked a question, which Direct3D
+        // 12 answers on any thread; nothing is created or destroyed on it,
+        // and the guard is dropped before this returns.
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
+        let removed = unsafe { hal.raw_device().GetDeviceRemovedReason() };
+        Some(removed.err().map(|error| error.code().0 as u32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+/// A removed reason as the log says it: its name and its code.
+fn removal_words(code: u32) -> String {
+    format!(
+        "Direct3D 12 says {} ({code:#010X})",
+        removal_name(code).unwrap_or("an unlisted reason")
+    )
+}
+
+/// DXGI_ERROR_DEVICE_HUNG: Windows reset the card because a frame on it
+/// took too long; see [`WgpuCompositor::failed_frame`].
+const DEVICE_HUNG: u32 = 0x887A_0006;
+
+/// The name of a reason Direct3D 12 gives for removing a device, as
+/// Microsoft's documentation writes it.
+fn removal_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        DEVICE_HUNG => "DXGI_ERROR_DEVICE_HUNG: the device took too long or stopped answering",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET: a badly formed command reset it",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR: the driver failed",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL: a call it could not take",
+        0x8007_000E => "E_OUTOFMEMORY: it ran out of memory",
+        _ => return None,
+    })
+}
+
 impl Compositor for WgpuCompositor {
     fn render(&mut self, plan: &FramePlan) -> Frame {
         // A dead device never comes back for this instance. What it hands
         // back is black, never a mid-export panic, and `lost` says so: the
-        // export stops with an error rather than write a file of black.
-        if self.dead() {
-            return Frame::black(plan.width, plan.height);
-        }
-        // Whatever the device says went wrong with this frame is caught
-        // here: memory it ran out of - an 8 GB card shared with the
-        // window, the decoder and the encoder (#297) - or a call it
-        // refused. Uncaught, it was logged and the frame went to the
-        // encoder wrong (audit 2026-10-11, finding 8). A frame drawn under
-        // one is a failed frame, as a failed readback is: the compositor is
-        // dead, and the export draws it again on a fresh device. The
-        // passes' own scopes inside still catch what they catch first, and
-        // what a scope misses still reaches the handler, which counts it.
-        let uncaught = self.uncaught.load(std::sync::atomic::Ordering::Relaxed);
-        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let (draws, vertices) = self.prepare(plan);
-        self.write_vertices(&vertices);
-        let frame = self.render_and_read(plan.width, plan.height, &draws, clear_of(plan.canvas));
-        let refused = pollster::block_on(validation.pop());
-        let exhausted = pollster::block_on(memory.pop());
-        let errors = [exhausted, refused].into_iter().flatten();
-        let mut failed = frame.is_none();
-        for error in errors {
-            log::error!(
-                "GPU composite at {:.3}s failed: {error}",
-                plan.time.as_f64()
-            );
-            failed = true;
-        }
-        if self.uncaught.load(std::sync::atomic::Ordering::Relaxed) != uncaught {
-            log::error!(
-                "GPU composite at {:.3}s was drawn while the device reported an error",
-                plan.time.as_f64()
-            );
-            failed = true;
-        }
-        match frame {
-            Some(frame) if !failed => frame,
-            _ => {
-                self.dead = true;
-                Frame::black(plan.width, plan.height)
+        // export stops with an error rather than write a file of black. A
+        // frame that fails on a device that is still there is drawn again
+        // on it, until it draws or the device is given up
+        // (`failed_frame`), so the loop ends.
+        loop {
+            if self.dead() {
+                self.say_why(|| plan.summary());
+                return Frame::black(plan.width, plan.height);
+            }
+            if let Some(frame) = self.render_once(plan) {
+                return frame;
             }
         }
     }
@@ -4152,6 +5093,10 @@ impl Compositor for WgpuCompositor {
         self.deliver_hdr = on;
     }
 
+    fn deliver_deep_sdr(&mut self, on: bool) {
+        self.deliver_deep_sdr = on;
+    }
+
     fn combine(
         &mut self,
         width: u32,
@@ -4161,7 +5106,84 @@ impl Compositor for WgpuCompositor {
         to: &Frame,
         pass: &TransitionPass,
     ) -> Option<Frame> {
+        // As `render`: drawn again on a device that is still there, until
+        // it draws or the device is given up.
+        loop {
+            if let Some(frame) = self.combine_once(width, height, time, from, to, pass) {
+                return Some(frame);
+            }
+            if self.dead() {
+                return None;
+            }
+        }
+    }
+}
+
+impl WgpuCompositor {
+    /// One drawing of `plan`: the frame, or `None` when it failed, the
+    /// failure counted against the device (`failed_frame`).
+    fn render_once(&mut self, plan: &FramePlan) -> Option<Frame> {
+        // Whatever the device says went wrong with this frame is caught
+        // here: memory it ran out of - an 8 GB card shared with the
+        // window, the decoder and the encoder (#297) - or a call it
+        // refused. Uncaught, it was logged and the frame went to the
+        // encoder wrong (audit 2026-10-11, finding 8). A frame drawn under
+        // one is a failed frame, as a failed readback is, and is drawn again
+        // (`failed_frame`). The
+        // passes' own scopes inside still catch what they catch first, and
+        // what a scope misses still reaches the handler, which counts it.
+        let uncaught = self.uncaught.load(std::sync::atomic::Ordering::Relaxed);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (draws, vertices) = self.prepare(plan);
+        self.write_vertices(&vertices);
+        let frame = self.render_and_read(plan.width, plan.height, &draws, clear_of(plan.canvas));
+        let refused = pollster::block_on(validation.pop());
+        let exhausted = pollster::block_on(memory.pop());
+        if exhausted.is_some() {
+            self.ran_out_of_memory();
+        }
+        let errors = [exhausted, refused].into_iter().flatten();
+        let mut failed = frame.is_none();
+        for error in errors {
+            log::error!(
+                "GPU composite at {:.3}s failed: {error}",
+                plan.time.as_f64()
+            );
+            failed = true;
+        }
+        if self.uncaught.load(std::sync::atomic::Ordering::Relaxed) != uncaught {
+            log::error!(
+                "GPU composite at {:.3}s was drawn while the device reported an error",
+                plan.time.as_f64()
+            );
+            failed = true;
+        }
+        match frame {
+            Some(frame) if !failed => {
+                self.drew_frame();
+                Some(frame)
+            }
+            _ => {
+                self.failed_frame();
+                None
+            }
+        }
+    }
+
+    /// One drawing of a transition; see [`Compositor::combine`].
+    #[allow(clippy::too_many_arguments)]
+    fn combine_once(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: f32,
+        from: &Frame,
+        to: &Frame,
+        pass: &TransitionPass,
+    ) -> Option<Frame> {
         if self.dead() {
+            self.say_why(|| format!("the transition {} at {width}x{height}", pass.key));
             return None;
         }
         // The two pictures, uploaded into the working space as any frame
@@ -4216,14 +5238,18 @@ impl Compositor for WgpuCompositor {
         }
         self.queue.submit([encoder.finish()]);
         let frame = self.read_back();
-        if frame.is_none() {
-            self.dead = true;
+        match frame {
+            Some(_) => self.drew_frame(),
+            None => {
+                self.failed_frame();
+                if self.dead() {
+                    self.say_why(|| format!("the transition {} at {width}x{height}", pass.key));
+                }
+            }
         }
         frame
     }
-}
 
-impl WgpuCompositor {
     /// Draws into the readback target and copies it out: one submit, one
     /// wait. `None` when the device did not deliver the pixels.
     fn render_and_read(

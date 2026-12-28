@@ -22,6 +22,28 @@ areas are already in progress or intentionally deferred, and it is
 no fun to review a big PR that has to be turned down for reasons that were
 invisible from outside.
 
+## What we merge
+
+Every PR needs **the basics**: the contributing terms confirmed, every
+commit signed off, and CI green on its own branch, rebased on `main`.
+After that, its size decides how it is handled:
+
+- **Small PRs are welcome and land quickly.** A bug fix, a missing
+  option, a rough edge smoothed: a few files and a couple of hundred lines
+  at most (translations aside). Fix the cause rather than working around
+  it, add a test where one fits, and keep it on topic.
+- **Large PRs nobody asked for go to the backlog.** We look at them when
+  their area comes up, which can take a while. To skip the wait, open an
+  issue first and agree the approach there; a large PR that follows such
+  an issue is reviewed like a small one.
+- **PRs that take Concat the wrong way are closed**, whatever their size:
+  lower quality or speed anywhere, a worse design than what is there, a
+  feature that does not fit the product, or a new dependency we did not
+  ask for. The reason is given in one line.
+
+A closed or backlogged PR is not a judgement of you; it is usually a sign
+the change needed an issue first.
+
 ## Setting up
 
 You will need Rust (see `rust-version` in `src/Cargo.toml`), the FFmpeg
@@ -78,21 +100,22 @@ around you; the engine avoids cleverness on purpose.
 Concat is published under **AGPL-3.0-or-later** ([`LICENSE`](LICENSE)) and
 also licensed on commercial terms by its owner ([`LICENSING.md`](LICENSING.md)).
 
-Contributions are accepted only under the agreement in [`CLA.md`](CLA.md).
-**You assign your contribution, and every right in it, to Concat's owner**,
-who may then license it on any terms, commercial ones included. In return you
-get a licence back to use your own work for anything, and a promise that it
-always stays available under the AGPL. If you are not willing to assign your
-work, please don't open a pull request; an issue describing the problem is
-just as welcome.
+Contributions come in under the terms in [`CLA.md`](CLA.md): **you license
+your contribution under the MIT No Attribution licence (MIT-0)**. You keep
+your copyright and can use your own work for anything; Concat's owner, and
+anyone else, can use it for anything too, commercial terms included, with no
+credit owed.
 
-Sign off your commits to indicate agreement:
+Two things are needed before a pull request can be merged:
 
-```sh
-git commit -s -m "your message"
-```
+1. Every commit is signed off, with your real name and a working email:
 
-Submitting a contribution accepts the agreement, with or without a sign-off.
+   ```sh
+   git commit -s -m "your message"
+   ```
+
+2. On your first pull request, a comment from you confirming you have read the
+   terms and agree to them. The pull request asks for it.
 
 ### File headers
 

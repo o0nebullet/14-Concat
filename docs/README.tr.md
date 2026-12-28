@@ -3,37 +3,37 @@
 </p>
 
 <h1 align="center">Concat</h1>
-<h3 align="center">Ücretsiz, açık kaynaklı ve çok platformlu video düzenleyici.</h3>
+<h3 align="center">Windows, Mac, Linux ve Android için ücretsiz, açık kaynaklı video düzenleyici.</h3>
 
 <div align="center">
 
-<img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/editor.png" alt="Concat editor" width="100%" />
+<img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/editor.png" alt="Ücretsiz ve açık kaynaklı video düzenleyici Concat: zaman çizelgesinde video, altyazı ve ses" width="100%" />
 
 <p align="center">
   <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/github/downloads/jub0t/concat/total?style=flat&logo=github&logoColor=F8F8F8&label=Downloads&labelColor=212123&color=0568FD" alt="Total Downloads" /></a>
   <a href="https://github.com/jub0t/Concat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jub0t/Concat/ci.yml?style=flat&logo=githubactions&logoColor=F8F8F8&label=Build&labelColor=000000" alt="Build Status" /></a>
-  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/badge/Version-0.2.10-0568FD?style=flat&logo=semver&logoColor=F8F8F8&labelColor=212123" alt="Concat Version 0.2.10" /></a>
+  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/badge/Version-0.2.15-0568FD?style=flat&logo=semver&logoColor=F8F8F8&labelColor=212123" alt="Concat Version 0.2.15" /></a>
   <a href="https://discord.gg/DVuPfpXfqP"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=flat&logo=discord&logoColor=F8F8F8&labelColor=000000" alt="Join Concat Discord" /></a>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-AGPL%20v3-0568FD?style=flat&logo=gnu&logoColor=F8F8F8&labelColor=212123" alt="License: AGPL-3.0-or-later" /></a>
 </p>
 
 <p align="center">
   <a href="https://www.star-history.com/jub0t/concat"><img src="https://api.star-history.com/badge?repo=jub0t/concat&type=rank" alt="Star History Rank" height="62" /></a>
-  <a href="https://trendshift.io/repositories/191379?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-191379" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/191379/daily?language=Rust" alt="jub0t%2FConcat | Trendshift" width="250" height="55"/></a>
-  <a href="https://concat.standalones.org/#download"><img src="../assets/download_button.svg" alt="Download Concat" width="251" /></a>
+  <a href="https://concatapp.com/"><img src="../assets/download_button.svg" alt="Download Concat" width="251" /></a>
+  <a href="https://trendshift.io/repositories/191379?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-191379" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/191379" alt="jub0t%2FConcat | Trendshift" width="250" height="55"/></a>
 </p>
 
-[🇬🇧 English](../README.md) · [🇩🇪 Deutsch](README.de.md) · [🇪🇸 Español](README.es.md) · [🇫🇷 Français](README.fr.md) · [🇮🇹 Italiano](README.it.md) · [🇳🇱 Nederlands](README.nl.md) · [🇵🇱 Polski](README.pl.md) · [🇧🇷 Português (Brasil)](README.pt-BR.md) · [🇷🇺 Русский](README.ru.md) · [🇺🇦 Українська](README.uk.md) · **🇹🇷 Türkçe** · [🇦🇿 Azərbaycanca](README.az.md) · [🇭🇷 Hrvatski](README.hr.md) · [🇮🇩 Bahasa Indonesia](README.id.md) · [🇻🇳 Tiếng Việt](README.vi.md) · [🇹🇭 ไทย](README.th.md) · [🇯🇵 日本語](README.ja.md) · [🇰🇷 한국어](README.ko.md) · [🇨🇳 简体中文](README.zh-Hans.md) · [🇹🇼 繁體中文](README.zh-TW.md) · [🇸🇦 العربية](README.ar.md) · [🇮🇱 עברית](README.he.md) · [🇮🇷 فارسی](README.fa.md) · [🇮🇳 हिन्दी](README.hi.md) · [🇵🇰 اردو](README.ur.md) · [🇧🇩 বাংলা](README.bn.md)
+[🇬🇧 English](../README.md) · [🇩🇪 Deutsch](README.de.md) · [🇪🇸 Español](README.es.md) · [🇫🇷 Français](README.fr.md) · [🇮🇹 Italiano](README.it.md) · [🇳🇱 Nederlands](README.nl.md) · [🇵🇱 Polski](README.pl.md) · [🇧🇷 Português (Brasil)](README.pt-BR.md) · [🇷🇺 Русский](README.ru.md) · [🇺🇦 Українська](README.uk.md) · **🇹🇷 Türkçe** · [🇦🇿 Azərbaycanca](README.az.md) · [🇭🇷 Hrvatski](README.hr.md) · [🇭🇺 Magyar](README.hu.md) · [🇮🇩 Bahasa Indonesia](README.id.md) · [🇻🇳 Tiếng Việt](README.vi.md) · [🇹🇭 ไทย](README.th.md) · [🇯🇵 日本語](README.ja.md) · [🇰🇷 한국어](README.ko.md) · [🇨🇳 简体中文](README.zh-Hans.md) · [🇹🇼 繁體中文](README.zh-TW.md) · [🇸🇦 العربية](README.ar.md) · [🇮🇱 עברית](README.he.md) · [🇮🇷 فارسی](README.fa.md) · [🇮🇳 हिन्दी](README.hi.md) · [🇵🇰 اردو](README.ur.md) · [🇧🇩 বাংলা](README.bn.md)
 
-> İngilizce README’den 11 Ekim 2026’da çevrildi. Güncel tutulan sürüm İngilizce olandır.
+> İngilizce README’den 27 Aralık 2026’da çevrildi. Güncel tutulan sürüm İngilizce olandır.
 
 ## Ücretli Sponsorlar
 
 <table width="100%">
   <tr>
     <td align="center">
-      <a href="https://proxyon.io/?ref=concat"><img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/proxyon_sponsor_logo.png" alt="Proxyon" width="80" /></a><br />
-      <a href="https://proxyon.io/?ref=concat"><b>Proxyon</b></a><br />
+      <a href="https://proxyon.io/?ref=RyT0teOs"><img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/proxyon_sponsor_logo.png" alt="Proxyon" width="80" /></a><br />
+      <a href="https://proxyon.io/?ref=RyT0teOs"><b>Proxyon</b></a><br />
       <sub>Geliştiriciler için kullandıkça öde proxy’ler<br /><code>JUB0T</code> koduyla %20 indirim</sub>
     </td>
   </tr>
@@ -41,64 +41,85 @@
 
 </div>
 
+> [!IMPORTANT]
+> **Concat'i iki resmi adresinden indirin: [concatapp.com](https://concatapp.com/) veya [GitHub Releases](https://github.com/jub0t/Concat/releases).** Orada her zaman ücretsiz ve reklamsızdır.
 
 ## Hakkında
 
-Concat; macOS, Windows, Linux ve Android için ücretsiz, açık kaynaklı bir video düzenleyicidir. Çoğu kurgunun ihtiyaç duyduğu her şeyi karşılar: otomatik altyazı, metinden sese, arka plan kaldırma, anahtar kare animasyonu, efektler ve yazılar, çok parçalı kurgu, 4K dışa aktarma. Hiçbir tuzak olmadan: filigran yok, hesap yok, abonelik yok, yükleme yok.
+Concat; Windows, macOS, Linux ve Android için ücretsiz, açık kaynaklı bir video düzenleyicidir. Videonuzu dökümünü düzenleyerek kesin, uzun bir kaydı kısa videolara dönüştürün, her sözü takip eden altyazılar ekleyin, arka planı kaldırın ve 4K olarak dışa aktarın. Filigran yok, hesap yok, abonelik yok.
 
-Her şey, GPU birleştiricili yerel bir Rust motorunda yerel olarak çalışır. Kurun, görüntüleri bırakın, kesin. Altyazı, ses ve kesme için yapay zekâ modelleri Ayarlar’dan bir kez indirilir ve sonrasında çevrimdışı çalışır. Görüntüleriniz diskinizden asla çıkmaz.
+Yapay zekâ dahil her şey kendi bilgisayarınızda veya telefonunuzda çalışır. Kurun, çekimlerinizi ekleyin ve düzenlemeye başlayın. Altyazı, ses ve arka plan kaldırma bir kez indirilir, sonra internetsiz çalışır. Çekimleriniz sizde kalır.
 
-**Şunlar için uygun:** TikTok, Reels ve Shorts, YouTube videoları, eğitimler ve ekran kayıtları, podcast kesitleri, memler.
+**Şunlar için:** TikTok videoları, Instagram Reels, YouTube Shorts ve uzun YouTube videoları, eğitim videoları, ekran kayıtları, podcast kesitleri ve meme'ler.
 
-**Makineler için de:** bir JSON-RPC API’si; böylece betikler ve yapay zekâ ajanları da onunla video kesebilir.
+**Yapay zekâ ajanlarına hazır:** yerleşik MCP sunucusu, Claude ve diğer ajanların Concat ile video düzenlemesini sağlar (`concat --mcp`, [kurulum](MCP.md)); JSON-RPC API'si de aynısını betikleriniz için yapar.
 
 ## Öne çıkanlar
 
-- 🚫 **Filigran yok. Hesap yok. Ödeme duvarı yok.** Asla.
-- 🔒 **%100 yerel.** Hiçbir şey yüklenmez. Çevrimdışı çalışır.
-- 💬 **Otomatik altyazı.** Yerel Whisper. Bir model boyutu seçin, zaman çizelgesinde biçimli altyazılar alın.
-- 🗣️ **Metinden sese + ses klonlama.** Ücretsiz yerel sesler ya da birkaç saniyelik kayıttan herhangi bir ses.
-- 🧍 **Arka plan kaldırma.** İnsanlar, nesneler ya da maskeyi kendiniz boyayın.
-- 🎞️ **Anahtar kareler.** Konum, ölçek, döndürme, saydamlık, ses düzeyi, efekt parametreleri. Yerleşik eğri düzenleyici.
-- ✨ **100 efekt, filtre ve geçiş.** GPU ile çizilir, önizlemede canlı.
-- ✂️ **Hızlı kesin.** Böl, kırp, ripple, birleştir, kareyi dondur, hız. İsterseniz manyetik zaman çizelgesi.
-- 🎚️ **Çok parçalı, çok zaman çizelgeli.** Bir projede birden çok kurgu. Karışım modları, kırpma, çevirmeler.
-- 📝 **Yazılar.** Yazı tipleri, kontur, gölge, arka plan plakası. Başlamak için hazır ayarlar.
-- 🎙️ **Tek anahtarla ses temizliği.** Gürültü azaltma, sesi iyileştirme, ses düzeyini dengeleme. Artı sincap, robot, telefon ve arkadaşları.
-- 📤 **Dışa aktarma.** H.264, HEVC, AV1. 4K 60’a kadar, 10 bit renk.
-- 🦀 **Yerel Rust motoru.** GPU birleştirici, proxy’ler, donanım çözme. 4K akıcı gezinir.
-- 🤖 **Betiklenebilir.** Betiklerin ve yapay zekâ ajanlarının video kesebileceği bir JSON-RPC API’si. Kaynaktan derlenen sürüm buna gRPC ve bir komut satırı aracı ekler.
-- 🖥️ **macOS, Windows, Linux, Android.** 26 dil. Aynı uygulama, aynı proje dosyaları.
+**Ücretsiz ve tamamen sizin**
+
+- 🚫 **Filigran yok. Hesap yok. Ödeme duvarı yok.** Hiçbir zaman.
+- 🔒 **Gizlilik en baştan düşünüldü.** Çekimleriniz cihazınızda kalır ve düzenleme internetsiz çalışır.
+- 🖥️ **Windows, macOS, Linux ve Android.** 27 dilde, her yerde aynı proje dosyalarıyla.
+
+**Yapay zekâ ile daha hızlı düzenleyin**
+
+- 📜 **Videoyu belge gibi düzenleyin.** Concat söylenen her şeyi yazıya döker. Kelimeleri silin, video da onlarla birlikte kesilsin. Duraklamaları ve "ıı" gibi dolgu sözlerini tek adımda temizleyin.
+- 📱 **Uzun videoları kısa videolara dönüştürün.** Concat tek başına anlamlı olan anları bulur ve her birini altyazılı, insanları kadrajda tutan dikey bir videoya çevirir.
+- 💬 **Kelime kelime otomatik altyazı.** Karaoke, Highlight ve Pop gibi hareketli stiller sesi takip eder. Satırları olduğu yerde düzenleyin, SRT altyazıları içe veya dışa aktarın.
+- 🥁 **Ritme göre kurgu.** Bir şarkı seçin, Concat kliplerinizi her geçiş bir vuruşa denk gelecek şekilde dizsin.
+- 🗣️ **Metinden konuşma ve ses klonlama.** Birçok dilde doğal sesler ya da kısa bir kayıttan istediğiniz ses.
+- 🎤 **Ses ayırma.** Sesi müzikten veya gürültüden ayırın ve her bölümün seviyesini ayarlayın.
+- 🧍 **Arka plan kaldırma, yeşil perde ve maskeler.** İnsanları ve nesneleri tek tıkla kesip çıkarın, yeşil perdeyi temizleyin ve anahtar karelerle hareket eden maskeleri üst üste koyun.
+- 🪄 **İyileştirme ve sabitleme.** Bulanık veya eski görüntüleri 2K'ya kadar canlandırın, titrek çekimleri dengeleyin.
+
+**Harika görünsün**
+
+- 🔠 **350'den fazla metin stili ve 120'den fazla yazı tipi.** Neondan el yazısına her ruh haline uygun başlıklar; Arapça, Çince, Hintçe, Japonca, Korece ve Tayca dahil birçok yazı sisteminde. Kontur, gölge, parlama ve arka plakaları karıştırıp kendi tarzınızı yaratın.
+- ✨ **150'den fazla efekt, filtre ve geçiş.** Sinematik görünümler, sarsıntılar, glitch'ler, retro film ve silme geçişleri, hepsi önizlemede canlı. Yenileri kütüphaneye gelir.
+- 🌀 **Giriş, çıkış ve döngü animasyonları.** Klipler, görseller, başlıklar ve şekiller için. Seçmeden önce her birinin nasıl oynadığını görün.
+- 🎞️ **Anahtar kareler ve hız rampaları.** Konum, boyut, döndürme, opaklık, ses düzeyi ve efektleri yerleşik eğri düzenleyiciyle canlandırın. Kare dondurma ve ters oynatma da var.
+- 🎙️ **Seslendirme ve ses temizleme.** Kurgunuzun üzerine kayıt yapın, ardından gürültüyü giderin, sesi iyileştirin ve ses yüksekliğini dengeleyin. Robottan telefona 25 ses efekti ekleyin.
+
+**Gerçek bir zaman çizelgesi**
+
+- ✂️ **Hızlı kesin, tam yerinden kesin.** Bölme, kırpma, ripple ve birleştirme, isteğe bağlı manyetik zaman çizelgesiyle. Her kesim tam kareye oturur.
+- 🎚️ **İhtiyacınız kadar iz ve zaman çizelgesi.** Video, görsel, başlık ve şekiller; karışım modları ve doğrudan görüntü üzerinde kırpma.
+- 📥 **İşlerinizi yanınızda getirin.** CapCut projelerini içe aktarın, klasörleri tek seferde ekleyin ve kendi şablonlarınızı kaydedin.
+- ⚡ **İlk saniyeden hızlı.** Videolar içe aktarılır aktarılmaz düzenlemeye hazır; Concat ekran kartınızdan en iyi şekilde yararlanır.
+- 📤 **60 fps'de 4K'ya kadar dışa aktarma.** H.264, HEVC ve AV1, 10 bit renk ve saydam video.
 
 ## İndir
 
-İki yol var:
+**[Concat'i concatapp.com'dan indirin](https://concatapp.com/#download)**. Sayfa bilgisayarınıza uygun sürümü seçer, [kurulum rehberi](https://concatapp.com/guides/install) de sizi adım adım yönlendirir. Tüm sürümler [GitHub Releases](https://github.com/jub0t/Concat/releases) sayfasında da bulunur.
 
-1. **[Web sitesi](https://concat.standalones.org/#download)** makineniz için doğru derlemeyi verir. Buradan başlayın.
-2. **[GitHub Releases](https://github.com/jub0t/Concat/releases)** her platform için her derlemeyi kurucular, paketler ve sağlama toplamlarıyla sunar. Kendiniz seçmek istediğinizde.
+- **Windows** · 64 bit Intel ve AMD, kurulum dosyası veya `.msi`
+- **macOS** · Apple silicon ve Intel
+- **Linux** · x86_64 ve ARM; `.deb`, `.rpm`, `.AppImage`, Arch paketi veya [Flatpark](https://flatpark.org/apps/app.concat.editor/) üzerinde topluluk Flatpak'i
+- **Android** · telefonlar ve tabletler
 
-Concat **beta** aşamasında: çalışıyor, ama hâlâ pürüzleri var. Bir tane bulduğunuzda [söyleyin](https://github.com/jub0t/Concat/issues).
+Concat'e yeni mi başlıyorsunuz? [İlk kurgunuzla](https://concatapp.com/guides/first-edit) başlayın, [bilgisayarınızda neler gerektiğine](https://concatapp.com/guides/system-requirements) bakın veya [forumda sorun](https://concatapp.com/forum/help).
 
-**Platformlar**
+## Sorular
 
-- ✅ **Windows** · x86_64 (ARM derlemelerine ara verildi, bkz. [#326](https://github.com/jub0t/Concat/issues/326)). Bir kurulum ve bir `.msi`. SmartScreen imzasız bir derlemeyi durdurursa: **Daha fazla bilgi** › **Yine de çalıştır**
-- ✅ **macOS** · Intel ve Apple Silicon. macOS imzasız bir derlemeyi açmayı reddederse: `xattr -dr com.apple.quarantine /Applications/Concat.app`
-- ✅ **Linux** · x86_64 ve ARM. `.deb`, `.rpm`, `.AppImage` ve bir Arch paketi. Ayrıca her sürümün x86_64 `.deb`’ini saran ve onunla güncellenen topluluk Flatpak deposu **[Flatpark](https://flatpark.org/apps/app.concat.editor/)** üzerinde bir Flatpak
-- ✅ **Android** · telefonlar ve tabletler
-- ✅ **iOS / iPadOS** · iPhone ve iPad, sideload ile
+**Concat gerçekten ücretsiz mi?** Evet. Düzenleyicinin tamamı ücretsiz; filigran, reklam ve abonelik yok.
 
-✅ Destekleniyor · 🚧 Çalışılıyor · 🧪 Test edilecek
+**İnternetsiz çalışır mı?** Evet. Düzenleme ve dışa aktarma internetsiz çalışır; altyazı, ses ve arka plan kaldırma da indirildikten sonra öyle.
 
-**Sistem gereksinimleri** ve isteğe bağlı model boyutları [web sitesinde](https://concat.standalones.org/guides/system-requirements).
+**Hesap gerekiyor mu?** Hayır. Oturum açmak isteğe bağlı.
 
-**[Code signing policy](../CODE_SIGNING.md)**
+**Çekimlerim gizli kalır mı?** Evet. Cihazınızda kalır. [Gizlilik politikası](https://concatapp.com/privacy), Concat'in hangi işler için internete bağlandığını anlatır.
+
+**YouTube, TikTok ve müşteri işleri için kullanabilir miyim?** Evet. Yaptığınız videolar sizindir.
+
+**Açık kaynaklı mı?** Evet, AGPL lisansıyla. Kodunu okumaya, derlemeye ve geliştirmeye davetlisiniz.
 
 ## Nasıl katkıda bulunulur
 
 > [!IMPORTANT]
-> Katkıda bulunmanın en iyi yolu [Releases](https://github.com/jub0t/Concat/releases) sayfasından bir derleme alıp kullanmaktır: nerede bozulduğunu bulun ve nerede daha iyi olabileceğini söyleyin.
+> Katkıda bulunmanın en iyi yolu [Concat'i kullanmak](https://github.com/jub0t/Concat/releases) ve onu daha da iyi yapacak şeyleri [bize anlatmaktır](https://github.com/jub0t/Concat/issues).
 >
-> Kod yazmaya hazır mısınız? [CONTRIBUTING.md](../CONTRIBUTING.md) kurulumu, ağacın düzenini, çalıştırılacak denetimleri ve katkıların nasıl lisanslandığını anlatır. Concat’i bir betikten, servisten ya da ajandan mı sürüyorsunuz? [Geliştirici belgeleri](https://concat.standalones.org/docs) Concat API’sini ve taşıyıcılarını anlatır: JSON-RPC ve gRPC. Proje [bu tartışmada](https://github.com/jub0t/Concat/discussions/3) duyuruldu.
+> Kod yazmaya hazır mısınız? [CONTRIBUTING.md](../CONTRIBUTING.md) kurulumu, ağacın düzenini, çalıştırılacak denetimleri ve katkıların nasıl lisanslandığını anlatır. Concat’i bir betikten, servisten ya da ajandan mı sürüyorsunuz? [Geliştirici belgeleri](https://concatapp.com/docs) Concat API’sini ve taşıyıcısını anlatır: JSON-RPC. Proje [bu tartışmada](https://github.com/jub0t/Concat/discussions/3) duyuruldu.
 > 
 > Katkıda bulunanlar Discord sunucusunda bir `@Contributor` rolü alabilir: istemeniz yeter.
 
@@ -117,3 +138,5 @@ Concat **beta** aşamasında: çalışıyor, ama hâlâ pürüzleri var. Bir tan
 ## DMCA
 
 Bu depodaki, sürümlerindeki ya da dağıttığı bir paket veya modeldeki bir şeyin telif hakkınızı ihlal ettiğini düşünüyorsanız [jub0trd@gmail.com](mailto:jub0trd@gmail.com) adresine şunları içeren bir e-posta gönderin: sahibi olduğunuz eserin açıklaması, ihlal eden içeriğin burada göründüğü yerin bağlantısı, iletişim bilgileriniz, kullanıma sizin, temsilcinizin ya da yasanın izin vermediğine iyi niyetle inandığınızı belirten bir beyan ve yalan beyanın cezai sorumluluğunu üstlenerek bildirimin doğru olduğunu ve hak sahibi ya da onun adına hareket etmeye yetkili olduğunuzu belirten, fiziksel veya elektronik imzanızı taşıyan bir beyan. Geçerli bildirimler hızla işleme alınır ve içeriği kaldırılan herkes aynı adrese karşı bildirim gönderebilir.
+
+<sub>Concat bağımsız bir projedir. CapCut, sahibinin ticari markasıdır ve Concat'in onunla bir bağlantısı yoktur.</sub>

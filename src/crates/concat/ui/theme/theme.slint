@@ -88,15 +88,15 @@ export global Theme {
     in-out property <int> playhead-choice: 0;
     /// The playhead wears `playhead-custom` rather than one of the list.
     out property <bool> playhead-is-custom: playhead-choice >= accent-names.length;
-    /// Which interface scale the window is drawn at: an index into the
-    /// scales Settings > Appearance lists, 0 being the display's own. Read
-    /// off the Theme global the way the theme and the accent are - it is a
-    /// fact about the window, not editor state - though it is not a colour:
-    /// the backend takes a multiplier, which Rust gives the open window as a
-    /// scale-factor event and puts in `SLINT_SCALE_FACTOR` for the next
-    /// launch (lib.rs, `on_settings_scale_changed`).
-    /// https://github.com/jub0t/Concat/issues/320
-    in-out property <int> ui-scale: 0;
+    /// The interface size, as the row of Settings > Appearance's Scale
+    /// dropdown: 0 is System, the display's own scale, and each row after
+    /// it a size of Rust's list (`prefs::UI_SCALES`), smallest first. A row,
+    /// not a percent: nothing in the tree is sized by it, since the window
+    /// itself is drawn at the display's factor times the size (Rust,
+    /// `platform::apply_ui_scale`). Set from the remembered size at launch,
+    /// on a pick, and to a smaller size when the one chosen does not fit
+    /// the screen.
+    in-out property <int> size-row: 0;
 
     // ── type ─────────────────────────────────────────────────────────────
     //
@@ -122,6 +122,12 @@ export global Theme {
     out property <length> fs-xl: 14px;
     out property <length> fs-input: 15px;
     out property <length> fs-display: 34px;
+    /// Sentences that wrap - a hint under a control, a note in a dialog.
+    /// Larger than the one-line labels around them, which are read at a
+    /// glance: a paragraph is read word by word, and at 11px, dim, on a
+    /// monitor without high DPI, the strokes break up and the words look
+    /// broken. Paired with `fg-muted`, never the dimmer `fg-dim`.
+    out property <length> fs-prose: 13px;
 
     // The weights the design actually calls for, uncompensated.
     //
@@ -213,6 +219,8 @@ export global Theme {
     out property <color> on-accent: tone.on;
     out property <color> green: dark ? Dark.green : Light.green;
     out property <color> on-green: dark ? Dark.on-green : Light.on-green;
+    /// cautionary: worked, but not as it should
+    out property <color> warn: dark ? Dark.warn : Light.warn;
 
     /// The `index`th accent under the palette that is on, for the row in
     /// Settings that offers them: each is shown as it would be worn, so the
@@ -283,6 +291,14 @@ export global Theme {
     out property <color> clip-body: dark ? Dark.clip-body : Light.clip-body;
     out property <color> clip-chip: dark ? Dark.clip-chip : Light.clip-chip;
     out property <color> wave-centre: dark ? Dark.wave-centre : Light.wave-centre;
+    out property <color> beat-mark: dark ? Dark.beat-mark : Light.beat-mark;
+    /// The first beat of a bar: amber, the colour beat markers usually
+    /// are, and apart from the accent the selection and playhead wear.
+    out property <color> beat-bar: dark ? Dark.beat-bar : Light.beat-bar;
+    /// The strip along a song's clip floor its beat ticks stand on, and
+    /// its height.
+    out property <color> beat-rail-ground: dark ? Dark.beat-rail-ground : Light.beat-rail-ground;
+    out property <length> beat-rail: 9px;
     out property <color> fade-shade: dark ? Dark.fade-shade : Light.fade-shade;
     out property <color> fade-edge: dark ? Dark.fade-edge : Light.fade-edge;
     out property <color> transition-in: dark ? Dark.transition-in : Light.transition-in;
